@@ -132,6 +132,11 @@ def marker():
     return "xq" + secrets.token_hex(4) + "qx"
 
 
+def marker_shapes(mk):
+    digits = "".join(secrets.choice("0123456789") for _ in range(12))
+    return ["1" + mk, digits, mk + "@xpars.test", "/" + mk]
+
+
 def for_context(context, base=None, char_map=None, evade=False):
     out = []
     seen = set()

@@ -54,12 +54,22 @@ def _finding(method, url, param, refs, char_map, working, status, body, mk):
     }
 
 
-def _probe_payloads(client, send, payloads_list, contexts, char_map, evade):
+ALL_PAYLOAD_CONTEXTS = ("html", "attribute", "attribute_unquoted", "script",
+                        "uri", "rcdata", "style", "comment", "json_reflection")
+
+
+def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
+                    recall=False):
     working = []
     tried = set()
     if not payloads_list:
         return working
-    for ctx in contexts:
+    ctx_list = list(contexts)
+    if recall:
+        for c in ALL_PAYLOAD_CONTEXTS:
+            if c not in ctx_list:
+                ctx_list.append(c)
+    for ctx in ctx_list:
         for p in payloads.for_context(ctx, payloads_list, char_map=char_map, evade=evade):
             if p in tried:
                 continue
@@ -86,51 +96,94 @@ def _synthetic_refs(contexts):
             for c in contexts]
 
 
-def _probe_reflection(send, mk):
+def _seen_in(marker, txt):
+    return (marker in txt) or (marker.lower() in txt.lower())
+
+
+def _reflecting_marker(send, mk):
+    for m in payloads.marker_shapes(mk):
+        r = send(m)
+        if r is None:
+            continue
+        try:
+            rb = r.text
+        except Exception:
+            continue
+        if _seen_in(m, rb):
+            return m, r, rb
+    return None
+
+
+def _probe_reflection(send, mk, recall=False):
     base = send(mk)
-    if base is None or waf.blocked(base):
+    if base is None or (waf.blocked(base) and not recall):
         return None
     try:
         bbody = base.text
     except Exception:
         return None
-    reachable = mk in bbody
+    if recall and not _seen_in(mk, bbody):
+        alt = _reflecting_marker(send, mk)
+        if alt is not None:
+            mk, base, bbody = alt
+
+    def _seen(txt):
+        return (mk in txt) or (recall and mk.lower() in txt.lower())
+
+    if waf.blocked(base) and recall and not _seen(bbody):
+        return None
+    reachable = _seen(bbody)
+    win = 200 if recall else None
     presp = send(detect.probe_value(mk))
     waf_on_payload = presp is not None and waf.blocked(presp)
-    if presp is not None and not waf_on_payload:
+    if presp is not None and (not waf_on_payload or recall):
         try:
             body = presp.text
         except Exception:
             body = bbody
-        refs = detect.reflections(body, mk, presp.headers.get("Content-Type", ""))
+        ct = presp.headers.get("Content-Type", "")
+        refs = detect.reflections(body, mk, ct, recall=recall)
+        cmap = detect.char_survival(body, mk, window=win, ci=recall)
+        status = presp.status_code
+        if recall and not refs and reachable:
+            body = bbody
+            ct = base.headers.get("Content-Type", "")
+            refs = detect.reflections(body, mk, ct, recall=True)
+            cmap = detect.char_survival(body, mk, window=win, ci=True)
+            status = base.status_code
         return {"mode": "normal", "refs": refs,
-                "char_map": detect.char_survival(body, mk),
-                "status": presp.status_code, "body": body,
+                "char_map": cmap, "marker": mk,
+                "status": status, "body": body,
                 "contexts": _contexts_from(refs),
                 "confirmed_any": any(r["confirmed"] for r in refs)}
     if reachable:
         contexts = list(WAF_EVADE_CONTEXTS)
         return {"mode": "waf", "refs": _synthetic_refs(contexts),
-                "char_map": {c: False for c in detect.PROBE_TAIL},
+                "char_map": {c: False for c in detect.PROBE_TAIL}, "marker": mk,
                 "status": getattr(presp, "status_code", base.status_code),
                 "body": bbody, "contexts": contexts, "confirmed_any": False}
     return {"mode": "dead"}
 
 
-def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evade):
+def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evade,
+                   recall=False):
     if not pr or pr.get("mode") == "dead":
         return None
     evade_eff = evade or pr["mode"] == "waf"
     working = _probe_payloads(client, send, payloads_list, pr["contexts"],
-                              pr["char_map"], evade_eff) if pr["refs"] else []
+                              pr["char_map"], evade_eff, recall) if pr["refs"] else []
     if pr["mode"] == "normal":
-        working = [p for p in working if detect.breaks_survive(p, pr["char_map"])]
-        if not (pr["confirmed_any"] or working):
+        if not recall:
+            working = [p for p in working if detect.breaks_survive(p, pr["char_map"])]
+        if not (pr["confirmed_any"] or working or (recall and pr["refs"])):
             return None
-        return _finding(method, url, param, pr["refs"], pr["char_map"], working,
-                        pr["status"], pr["body"], mk)
+        f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
+                     pr["status"], pr["body"], pr.get("marker", mk))
+        if recall and not working and not pr["confirmed_any"]:
+            f["how"] = "recall-reflection"
+        return f
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
-                 pr["status"], pr["body"], mk)
+                 pr["status"], pr["body"], pr.get("marker", mk))
     f["waf"] = "payload-blocked"
     if working:
         f["how"] = "waf-evaded"
@@ -149,7 +202,7 @@ def _field_default(name, values):
     return "1"
 
 
-def scan_url(client, url, payloads_list=None, blind=None, evade=False):
+def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False):
     findings = []
     blind_sent = []
     for name in params.injectable(url):
@@ -161,8 +214,8 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False):
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk), "GET", url, name, mk,
-                           payloads_list, send, client, evade)
+        f = _build_finding(_probe_reflection(send, mk, recall), "GET", url, name, mk,
+                           payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
         if blind and send(blind) is not None:
@@ -171,7 +224,7 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False):
 
 
 def scan_form(client, action, fields, payloads_list=None, blind=None, evade=False,
-              json_body=False, multipart=False, values=None):
+              json_body=False, multipart=False, values=None, recall=False):
     findings = []
     blind_sent = []
     method = "POST-JSON" if json_body else "POST"
@@ -188,8 +241,8 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk), method, action, name, mk,
-                           payloads_list, send, client, evade)
+        f = _build_finding(_probe_reflection(send, mk, recall), method, action, name, mk,
+                           payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
         if blind and send(blind) is not None:
@@ -211,7 +264,8 @@ def _header_probe_value(hname, probe):
     return probe
 
 
-def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True):
+def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True,
+                 recall=False):
     findings = []
     for hname in REFLECT_HEADERS:
         mk = payloads.marker()
@@ -222,8 +276,8 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk), "HEADER", url, hname, mk,
-                           payloads_list, send, client, evade)
+        f = _build_finding(_probe_reflection(send, mk, recall), "HEADER", url, hname, mk,
+                           payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
     if cookie_probe:
@@ -235,14 +289,15 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(csend, mk), "COOKIE", url,
-                           "Cookie:xpars", mk, payloads_list, csend, client, evade)
+        f = _build_finding(_probe_reflection(csend, mk, recall), "COOKIE", url,
+                           "Cookie:xpars", mk, payloads_list, csend, client, evade, recall)
         if f is not None:
             findings.append(f)
     return findings
 
 
-def scan_json_template(client, action, template, payloads_list=None, evade=False):
+def scan_json_template(client, action, template, payloads_list=None, evade=False,
+                       recall=False):
     from . import jsontpl
     findings = []
     for path in jsontpl.leaves(template):
@@ -255,8 +310,8 @@ def scan_json_template(client, action, template, payloads_list=None, evade=False
                 return None
 
         pname = ".".join(str(k) for k in path) or "(root)"
-        f = _build_finding(_probe_reflection(send, mk), "POST-JSON", action, pname,
-                           mk, payloads_list, send, client, evade)
+        f = _build_finding(_probe_reflection(send, mk, recall), "POST-JSON", action, pname,
+                           mk, payloads_list, send, client, evade, recall)
         if f is not None:
             f["json_template"] = template
             f["json_path"] = list(path)
@@ -264,7 +319,7 @@ def scan_json_template(client, action, template, payloads_list=None, evade=False
     return findings, []
 
 
-def scan_path(client, url, payloads_list=None, evade=False):
+def scan_path(client, url, payloads_list=None, evade=False, recall=False):
     findings = []
     for idx, seg in params.path_segments(url):
         mk = payloads.marker()
@@ -275,9 +330,9 @@ def scan_path(client, url, payloads_list=None, evade=False):
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk), "PATH", url,
+        f = _build_finding(_probe_reflection(send, mk, recall), "PATH", url,
                            "path[%d]:%s" % (idx, seg), mk, payloads_list, send,
-                           client, evade)
+                           client, evade, recall)
         if f is not None:
             f["path_index"] = idx
             findings.append(f)
@@ -287,7 +342,8 @@ def scan_path(client, url, payloads_list=None, evade=False):
 GRAPHQL_JSON_CONTEXTS = ("json_reflection", "encoded")
 
 
-def scan_graphql(client, action, query, variables=None, payloads_list=None, evade=False):
+def scan_graphql(client, action, query, variables=None, payloads_list=None, evade=False,
+                 recall=False):
     from . import jsontpl
     variables = variables if variables is not None else {}
     template = {"query": query, "variables": variables}
@@ -305,8 +361,8 @@ def scan_graphql(client, action, query, variables=None, payloads_list=None, evad
                 return None
 
         pname = ".".join(str(k) for k in path)
-        f = _build_finding(_probe_reflection(send, mk), "GRAPHQL", action, pname,
-                           mk, payloads_list, send, client, evade)
+        f = _build_finding(_probe_reflection(send, mk, recall), "GRAPHQL", action, pname,
+                           mk, payloads_list, send, client, evade, recall)
         if f is not None:
             f["json_template"] = template
             f["json_path"] = list(path)
@@ -620,7 +676,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
          crlf=False, stop_on_confirm=False, evade=False, header_scan=False,
          json_forms=None, path_scan=False, multipart=False, json_templates=None,
          csti=False, graphql=None, dom_urls=None, prefilter=True, on_update=None,
-         on_progress=None, do_harvest=False):
+         on_progress=None, do_harvest=False, recall=False):
     result = {"findings": [], "dom": [], "blind_sent": [], "interrupted": False}
     _STOP.clear()
     confirmed = set()
@@ -638,15 +694,17 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                 base = client.get(u)
             except Exception:
                 base = None
-            if base is None or getattr(base, "status_code", 0) >= 400:
+            if base is None:
                 return [], []
-        finds, blind_sent = scan_url(client, u, payloads_list, blind, evade)
+            if not recall and getattr(base, "status_code", 0) >= 400:
+                return [], []
+        finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall)
         if crlf and not _STOP.is_set():
             finds = finds + crlf_mod.scan_crlf(client, u)
-        if path_scan and not _STOP.is_set() and not _path_scan_futile(client, u):
-            finds = finds + scan_path(client, u, payloads_list, evade)
+        if path_scan and not _STOP.is_set() and (recall or not _path_scan_futile(client, u)):
+            finds = finds + scan_path(client, u, payloads_list, evade, recall)
         if header_scan and not _STOP.is_set():
-            finds = finds + scan_headers(client, u, payloads_list, evade)
+            finds = finds + scan_headers(client, u, payloads_list, evade, recall=recall)
         if csti and not _STOP.is_set():
             finds = finds + scan_csti(client, u)
         if stop_on_confirm and finds:
@@ -673,18 +731,20 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                 futures[pool.submit(run_get, item)] = ("GET", item)
             elif kind == "JSONT":
                 futures[pool.submit(scan_json_template, client, item["action"],
-                                    item["template"], payloads_list, evade)] = ("JSONT", item)
+                                    item["template"], payloads_list, evade,
+                                    recall)] = ("JSONT", item)
             elif kind == "GQL":
                 futures[pool.submit(scan_graphql, client, item["url"], item["query"],
-                                    item.get("variables"), payloads_list, evade)] = ("GQL", item)
+                                    item.get("variables"), payloads_list, evade,
+                                    recall)] = ("GQL", item)
             elif kind == "JSON":
                 futures[pool.submit(scan_form, client, item["action"],
                                     item["fields"], payloads_list, blind, evade,
-                                    True, False, item.get("values"))] = ("JSON", item)
+                                    True, False, item.get("values"), recall)] = ("JSON", item)
             else:
                 futures[pool.submit(scan_form, client, item["action"],
                                     item["fields"], payloads_list, blind, evade,
-                                    False, multipart, item.get("values"))] = ("POST", item)
+                                    False, multipart, item.get("values"), recall)] = ("POST", item)
         total = len(futures)
         done = 0
         for fut in cf.as_completed(futures):

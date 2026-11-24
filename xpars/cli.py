@@ -179,6 +179,9 @@ def build_parser():
     p.add_argument("--render", action="store_true")
     p.add_argument("--render-pages", dest="render_pages", type=int, default=30)
     p.add_argument("--endpoints", dest="endpoints")
+    p.add_argument("--recall", action="store_true",
+                   help="hicbir yansimayi kacirma modu: baglam tespiti payload denemesini "
+                        "ve bulgu uretimini engellemez, FP artar")
     p.add_argument("--aggressive-dedup", dest="aggressive_dedup", action="store_true")
     p.add_argument("--no-dedup", dest="no_dedup", action="store_true")
     p.add_argument("--verify", action="store_true")
@@ -514,11 +517,19 @@ def main(argv=None):
             and not graphql and not args.header_scan:
         print("test edilecek hedef yok (domain icin --auto, POST icin --data ekle)")
         return 1
-    if args.full_payloads:
+    if args.recall:
+        args.evade = True
+        if args.confirmed_only:
+            args.confirmed_only = False
+            print("[recall] --confirmed-only kapatildi: recall hicbir adayi elemez")
+    if args.full_payloads or args.recall:
         payload_list = payloads.load_full()
         print("[payload] tam liste: %d payload" % len(payload_list))
     else:
         payload_list = payloads.load(args.payloads_file)
+    if args.recall:
+        print("[recall] kacirma-yok modu acik: FP beklenir; --confirm + --render "
+              "ile dogrulama onerilir")
     if args.auto or args.crawl is not None or args.passive:
         dom_list = list(all_endpoints)
         if args.header_scan or args.path_scan:
@@ -624,14 +635,15 @@ def main(argv=None):
                           graphql=graphql, dom_urls=dom_list,
                           prefilter=not args.no_prefilter, on_update=_flush_report,
                           on_progress=(None if args.verbose else _scan_progress),
-                          do_harvest=False)
+                          do_harvest=False, recall=args.recall)
     interrupted = result.get("interrupted")
     if interrupted:
         _INTERRUPTED = True
     if args.header_scan and not targets and not interrupted:
         extra = []
         for u in permitted:
-            extra += scanner.scan_headers(client, u, payload_list, args.evade)
+            extra += scanner.scan_headers(client, u, payload_list, args.evade,
+                                          recall=args.recall)
         result["findings"] = scanner.dedup_findings(result["findings"] + extra)
     if args.stored and not interrupted:
         if args.auto or args.crawl is not None or args.passive:

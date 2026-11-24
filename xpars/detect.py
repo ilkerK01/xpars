@@ -213,31 +213,41 @@ def _context_at(body, low, idx, marker, is_json):
     return ("encoded", False)
 
 
-def _all_indices(body, marker):
+def _all_indices(body, marker, cap=50, ci=False):
+    hay = body.lower() if ci else body
+    ndl = marker.lower() if ci else marker
     out = []
     start = 0
     while True:
-        i = body.find(marker, start)
+        i = hay.find(ndl, start)
         if i < 0:
             break
         out.append(i)
-        start = i + len(marker)
-        if len(out) >= 50:
+        start = i + len(ndl)
+        if len(out) >= cap:
             break
     return out
 
 
-def reflections(body, marker, content_type=""):
+def reflections(body, marker, content_type="", recall=False):
     out = []
     low = body.lower()
     ct = (content_type or "").lower()
     is_json = "json" in ct and "html" not in ct
     is_js_doc = ("javascript" in ct or "ecmascript" in ct) and "html" not in ct
-    for idx in _all_indices(body, marker):
+    cap = 400 if recall else 50
+    for idx in _all_indices(body, marker, cap, ci=recall):
         if is_js_doc:
-            out.append({"context": "encoded", "confirmed": False,
-                        "index": idx,
-                        "score": CONTEXT_SCORE[("encoded", False)]})
+            if recall:
+                tail = body[idx + len(marker):idx + len(marker) + 12]
+                conf = ('"' in tail) or ("'" in tail) or ("`" in tail)
+                out.append({"context": "script", "confirmed": conf,
+                            "index": idx,
+                            "score": CONTEXT_SCORE[("script", conf)]})
+            else:
+                out.append({"context": "encoded", "confirmed": False,
+                            "index": idx,
+                            "score": CONTEXT_SCORE[("encoded", False)]})
             continue
         context, confirmed = _context_at(body, low, idx, marker, is_json)
         score = CONTEXT_SCORE.get((context, confirmed), 20 if confirmed else 8)
@@ -267,10 +277,11 @@ _ENTITY = {
 _SURVIVE_WINDOW = 10
 
 
-def char_survival(body, marker):
+def char_survival(body, marker, window=None, ci=False):
+    w = window if window is not None else _SURVIVE_WINDOW
     survived = {ch: False for ch in PROBE_TAIL}
-    for idx in _all_indices(body, marker):
-        seg = body[idx + len(marker):idx + len(marker) + _SURVIVE_WINDOW]
+    for idx in _all_indices(body, marker, ci=ci):
+        seg = body[idx + len(marker):idx + len(marker) + w]
         for ch in PROBE_TAIL:
             if not survived[ch] and ch in seg:
                 survived[ch] = True
