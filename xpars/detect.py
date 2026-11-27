@@ -166,7 +166,7 @@ def _js_breaks(tail, quote):
     return False
 
 
-def _context_at(body, low, idx, marker, is_json):
+def _context_at(body, low, idx, marker, nonhtml_doc):
     tail = body[idx + len(marker):idx + len(marker) + 12]
     raw_lt = "<" in tail
     raw_gt = ">" in tail
@@ -196,7 +196,7 @@ def _context_at(body, low, idx, marker, is_json):
     if m:
         attr_name = m[-1].lower()
     in_uri_attr = attr_name in URI_ATTRS
-    if raw_lt and raw_gt and not is_json:
+    if raw_lt and raw_gt and not nonhtml_doc:
         return ("html", True)
     if inside_dq and raw_dq and _attr_breaks(tail, '"'):
         return ("attribute", True)
@@ -208,7 +208,7 @@ def _context_at(body, low, idx, marker, is_json):
     if in_tag and not inside_dq and not inside_sq and ATTR_UNQUOTED.search(pre) \
             and not (raw_lt and raw_gt):
         return ("attribute_unquoted", True)
-    if raw_lt and raw_gt and is_json:
+    if raw_lt and raw_gt and nonhtml_doc:
         return ("json_reflection", False)
     return ("encoded", False)
 
@@ -234,6 +234,9 @@ def reflections(body, marker, content_type="", recall=False):
     low = body.lower()
     ct = (content_type or "").lower()
     is_json = "json" in ct and "html" not in ct
+    ct_main = ct.split(";", 1)[0].strip()
+    nonhtml_doc = "html" not in ct and (
+        is_json or "/xml" in ct or "+xml" in ct or ct_main == "text/plain")
     is_js_doc = ("javascript" in ct or "ecmascript" in ct) and "html" not in ct
     cap = 400 if recall else 50
     for idx in _all_indices(body, marker, cap, ci=recall):
@@ -249,7 +252,7 @@ def reflections(body, marker, content_type="", recall=False):
                             "index": idx,
                             "score": CONTEXT_SCORE[("encoded", False)]})
             continue
-        context, confirmed = _context_at(body, low, idx, marker, is_json)
+        context, confirmed = _context_at(body, low, idx, marker, nonhtml_doc)
         score = CONTEXT_SCORE.get((context, confirmed), 20 if confirmed else 8)
         out.append({"context": context, "confirmed": confirmed,
                     "index": idx, "score": score})

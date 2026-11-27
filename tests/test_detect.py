@@ -63,6 +63,24 @@ def test_html_confirmed_with_html_ct():
     assert detect.reflection(body, mk, "text/html") == (True, "html", True)
 
 
+def test_text_plain_not_confirmed():
+    mk = "xqdeadbeefqx"
+    body = "<div>" + mk + "'\"<></div>"
+    reflected, context, confirmed = detect.reflection(body, mk, "text/plain; charset=utf-8")
+    assert reflected is True
+    assert confirmed is False
+    assert context == "json_reflection"
+
+
+def test_xml_not_confirmed():
+    mk = "xqdeadbeefqx"
+    body = "<root>" + mk + "'\"<></root>"
+    reflected, context, confirmed = detect.reflection(body, mk, "application/xml")
+    assert reflected is True
+    assert confirmed is False
+    assert context == "json_reflection"
+
+
 def test_script_double_quote_string_raw_single_not_confirmed():
     mk = "xqdeadbeefqx"
     body = ('<script>self.__next_f.push([1,"x\\"urlParts\\":[\\"\\",\\"login'
