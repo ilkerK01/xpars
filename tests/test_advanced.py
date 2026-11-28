@@ -153,6 +153,7 @@ def test_json_reflection_severity_medium(server):
     jf = [f for f in finds if f["context"] == "json_reflection"]
     assert jf
     assert jf[0]["severity"] == "medium"
+    assert jf[0]["confidence"] != "confirmed"
 
 
 def test_scan_dom_urls_covers_paramless(server):

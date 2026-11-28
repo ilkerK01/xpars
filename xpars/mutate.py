@@ -4,6 +4,7 @@ import re
 
 TAG_RE = re.compile(r"<\s*([A-Za-z][A-Za-z0-9]*)")
 _CALL_RE = re.compile(r"\b(alert|confirm|prompt)\s*\(")
+_FN_RE = re.compile(r"\b(alert|confirm|prompt)\b")
 
 
 def _case_mix(s):
@@ -78,6 +79,20 @@ def _fullwidth_brackets(s):
     return s.replace("<", "＜").replace(">", "＞")
 
 
+def _alt_funcs(s):
+    m = _CALL_RE.search(s)
+    if not m:
+        return []
+    cur = m.group(1)
+    return [_FN_RE.sub(fn, s) for fn in ("confirm", "prompt", "alert") if fn != cur]
+
+
+def _group_call(s):
+    if not _CALL_RE.search(s):
+        return None
+    return _CALL_RE.sub(lambda m: "(" + m.group(1) + ")(", s)
+
+
 def variants(payload, char_map=None):
     out = []
     seen = set()
@@ -98,6 +113,9 @@ def variants(payload, char_map=None):
         add(v)
     for v in _fn_wrap(payload):
         add(v)
+    for v in _alt_funcs(payload):
+        add(v)
+    add(_group_call(payload))
     add(_fullwidth_brackets(payload))
 
     blocked_paren = char_map is not None and not char_map.get("(", True)

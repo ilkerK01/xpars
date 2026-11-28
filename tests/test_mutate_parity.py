@@ -31,3 +31,14 @@ def test_existing_variants_preserved():
 def test_no_variant_equals_input():
     p = "<svg onload=alert(1)>"
     assert p not in mutate.variants(p)
+
+
+def test_alt_funcs_present():
+    vs = mutate.variants("<svg onload=alert(1)>")
+    assert any("confirm(1)" in v for v in vs)
+    assert any("prompt(1)" in v for v in vs)
+
+
+def test_group_call_present():
+    vs = mutate.variants('"><svg onload=alert(1)>')
+    assert any("(alert)(1)" in v for v in vs)

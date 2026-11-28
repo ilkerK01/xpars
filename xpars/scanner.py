@@ -21,16 +21,20 @@ def _contexts_from(refs):
     return out
 
 
+NON_EXECUTABLE_CONTEXTS = ("json_reflection", "encoded", "none")
+
+
 def _finding(method, url, param, refs, char_map, working, status, body, mk):
     best = refs[0]["context"] if refs else "none"
     best_confirmed = refs[0]["confirmed"] if refs else False
+    executable = best not in NON_EXECUTABLE_CONTEXTS
     if best == "json_reflection":
         severity = "medium"
     elif best == "encoded":
         severity = "low"
     else:
         severity = "high"
-    if working:
+    if working and executable:
         confidence = "confirmed"
     elif best == "json_reflection":
         confidence = "non-executable"
