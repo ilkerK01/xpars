@@ -1,6 +1,14 @@
 from __future__ import annotations
 
+import html
 import re
+
+_ASCII_LOWER_MAP = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
+
+
+def _ascii_lower(s):
+    return s.translate(_ASCII_LOWER_MAP)
+
 
 PROBE_TAIL = "<>'\"`();/{}=\\"
 
@@ -17,7 +25,10 @@ SOURCES = ("location.hash", "location.search", "location.href", "document.url",
            "location.pathname", "location)", "document.location",
            "url.searchparams", "new urlsearchparams", "postmessage", "onmessage",
            "localstorage", "sessionstorage", "document.cookie", "document.baseuri",
-           "history.state", "event.data")
+           "history.state", "event.data", "usesearchparams", "useparams",
+           "$route.query", "$route.params", "$route.hash", "this.$route",
+           "$location.search", "$location.hash", "router.query", "route.query",
+           "searchparams.get")
 
 SCRIPT_RE = re.compile(r"<script[^>]*>(.*?)</script>", re.IGNORECASE | re.DOTALL)
 ATTR_UNQUOTED = re.compile(r"=\s*[^\s\"'<>]*$")
@@ -214,8 +225,8 @@ def _context_at(body, low, idx, marker, nonhtml_doc):
 
 
 def _all_indices(body, marker, cap=50, ci=False):
-    hay = body.lower() if ci else body
-    ndl = marker.lower() if ci else marker
+    hay = _ascii_lower(body) if ci else body
+    ndl = _ascii_lower(marker) if ci else marker
     out = []
     start = 0
     while True:
@@ -231,15 +242,16 @@ def _all_indices(body, marker, cap=50, ci=False):
 
 def reflections(body, marker, content_type="", recall=False):
     out = []
-    low = body.lower()
+    low = _ascii_lower(body)
     ct = (content_type or "").lower()
     is_json = "json" in ct and "html" not in ct
     ct_main = ct.split(";", 1)[0].strip()
-    nonhtml_doc = "html" not in ct and (
+    is_svg = "svg" in ct
+    nonhtml_doc = "html" not in ct and not is_svg and (
         is_json or "/xml" in ct or "+xml" in ct or ct_main == "text/plain")
     is_js_doc = ("javascript" in ct or "ecmascript" in ct) and "html" not in ct
     cap = 400 if recall else 50
-    for idx in _all_indices(body, marker, cap, ci=recall):
+    for idx in _all_indices(body, marker, cap, ci=True):
         if is_js_doc:
             if recall:
                 tail = body[idx + len(marker):idx + len(marker) + 12]
@@ -306,14 +318,31 @@ def _payload_signature(payload):
     handler = PAYLOAD_HANDLER_RE.search(payload)
     handler_txt = handler.group(0).lower().rstrip("= ") if handler else ""
     scheme = bool(PAYLOAD_SCHEME_RE.search(payload))
+    if not scheme:
+        decoded = html.unescape(payload)
+        decoded = re.sub(r"[\t\n\r\x00\x0b\x0c]", "", decoded)
+        scheme = bool(PAYLOAD_SCHEME_RE.search(decoded))
     return tag_name, handler_txt, scheme
 
 
 NEEDS_BREAKOUT = ("rcdata", "comment", "style")
 
 
+def _unescaped_quote(body, i, p, q):
+    off = p.find(q)
+    if off < 0:
+        return False
+    pos = i + off
+    bs = 0
+    k = pos - 1
+    while k >= 0 and body[k] == "\\":
+        bs += 1
+        k -= 1
+    return bs % 2 == 0
+
+
 def _script_quote_breaks(body, p):
-    low = body.lower()
+    low = _ascii_lower(body)
     start = 0
     while True:
         i = body.find(p, start)
@@ -321,7 +350,9 @@ def _script_quote_breaks(body, p):
             return False
         if _enclosing_special(low, i) == "script" and _script_executable(low, i):
             q = _js_string_quote(body[_script_content_start(low, i):i])
-            if q is None or q in p:
+            if q is None or (q == "`" and "${" in p):
+                return True
+            if q in p and _unescaped_quote(body, i, p, q):
                 return True
         start = i + len(p)
 
@@ -331,9 +362,10 @@ def payload_lands(body, payload, context=None):
     if len(p) < 4:
         return False
     has_tag = bool(TAG_RE.search(p))
-    has_scheme = bool(PAYLOAD_SCHEME_RE.search(p))
-    breaks = any(c in p for c in "<>\"'")
+    breaks = any(c in p for c in "<>\"'`") if context is None else ("<" in p)
     strict = context in NEEDS_BREAKOUT
+    if context == "script" and p in body and _script_quote_breaks(body, p):
+        return True
     if p in body and (has_tag or (breaks and not strict)):
         if context == "script":
             if _script_quote_breaks(body, p):
@@ -341,6 +373,11 @@ def payload_lands(body, payload, context=None):
         else:
             return True
     tag_name, handler_txt, scheme = _payload_signature(p)
+    if handler_txt and not tag_name and p in body \
+            and context in ("attribute", "attribute_unquoted", None):
+        rx = re.compile(r"<[^<>]*" + re.escape(handler_txt) + r"\s*=", re.IGNORECASE)
+        if rx.search(body):
+            return True
     if tag_name and handler_txt:
         rx = re.compile("<" + re.escape(tag_name) + r"[^<>\"'&]*" + re.escape(handler_txt)
                         + r"\s*=", re.IGNORECASE)

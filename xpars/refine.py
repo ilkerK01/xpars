@@ -7,15 +7,20 @@ from urllib.parse import (SplitResult, parse_qsl, urlencode, urljoin, urlsplit,
 STATIC_EXT = {"css", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2",
               "ttf", "eot", "pdf", "zip", "rar", "gz", "mp4", "webm", "webp",
               "map", "bmp", "mp3", "avi", "mov", "otf"}
+QUERY_KEEP_EXT = {"svg", "pdf"}
+ROUTING_PARAMS = {"page", "action", "act", "view", "module", "mod", "do", "op",
+                  "cmd", "controller", "route", "r", "type", "func", "step",
+                  "tab", "section", "template", "tpl", "method", "screen", "p",
+                  "format", "output", "cat", "category", "content", "layout",
+                  "show", "sub", "file", "ctrl", "mode", "lang", "render", "fmt"}
 NUM_RE = re.compile(r"^\d+$")
 _EMPTY_SPLIT = SplitResult("", "", "", "", "")
 
-JUNK_TOKENS = ("&q;", "&a;", "&s;", "&l;", "&g;", "&p;", "&#",
-               "{", "}", "<", ">", "`", "\\", "\"")
+JUNK_TOKENS = ("&q;", "&a;", "&s;", "&l;", "&g;", "&p;")
 
 
 def is_junk(url):
-    if any(ch.isspace() for ch in url):
+    if any(ch in url for ch in "\t\n\r\x0b\x0c"):
         return True
     return any(tok in url for tok in JUNK_TOKENS)
 
@@ -59,6 +64,8 @@ def normalize(url):
     parts = safe_split(url)
     scheme = (parts.scheme or "http").lower()
     h = (parts.hostname or "").lower()
+    if ":" in h:
+        h = "[" + h + "]"
     port = safe_port(parts)
     netloc = h
     if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
@@ -72,8 +79,11 @@ def _pattern_key(url, collapse_numbers=True):
     path = parts.path
     if collapse_numbers:
         path = "/".join("N" if NUM_RE.match(s) else s for s in path.split("/"))
-    names = tuple(sorted(k for k, _ in parse_qsl(parts.query, keep_blank_values=True)))
-    return (parts.scheme, parts.netloc, path, names)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    names = tuple(sorted(k for k, _ in pairs))
+    routing = tuple(sorted((k, v) for k, v in pairs
+                           if k.lower() in ROUTING_PARAMS and v and not NUM_RE.match(v)))
+    return (parts.scheme, parts.netloc, path, names, routing)
 
 
 def refine(urls, params_only=False, drop_static=True, dedup=True, collapse_numbers=False):
@@ -88,7 +98,9 @@ def refine(urls, params_only=False, drop_static=True, dedup=True, collapse_numbe
         except Exception:
             continue
         parts = urlsplit(n)
-        if drop_static and _ext(parts.path) in STATIC_EXT:
+        ext = _ext(parts.path)
+        if drop_static and ext in STATIC_EXT \
+                and not (ext in QUERY_KEEP_EXT and parts.query):
             continue
         if params_only and not parts.query:
             continue

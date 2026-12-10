@@ -3,7 +3,7 @@ from __future__ import annotations
 import concurrent.futures as cf
 import sys
 import threading
-from urllib.parse import parse_qsl, quote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from . import crlf as crlf_mod
 from . import detect, harvest, params, payloads, refine, waf
@@ -62,37 +62,80 @@ ALL_PAYLOAD_CONTEXTS = ("html", "attribute", "attribute_unquoted", "script",
                         "uri", "rcdata", "style", "comment", "json_reflection")
 
 
+def _raw_breakout(char_map):
+    return any(char_map.get(c, False) for c in "<>\"'`")
+
+
+def _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden):
+    primary = list(contexts)
+    added = []
+    if recall or broaden:
+        added = [c for c in ALL_PAYLOAD_CONTEXTS if c not in primary]
+    for ctx in primary:
+        for p in payloads.for_context(ctx, payloads_list, char_map=char_map, evade=evade):
+            yield ctx, p
+    for ctx in added:
+        for p in payloads.for_context(ctx, base=[], char_map=char_map, evade=evade):
+            yield ctx, p
+
+
 def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
-                    recall=False):
+                    recall=False, broaden=False, prefix="", require_tag=False):
     working = []
     tried = set()
+    blocked = 0
     if not payloads_list:
-        return working
-    ctx_list = list(contexts)
-    if recall:
-        for c in ALL_PAYLOAD_CONTEXTS:
-            if c not in ctx_list:
-                ctx_list.append(c)
-    for ctx in ctx_list:
-        for p in payloads.for_context(ctx, payloads_list, char_map=char_map, evade=evade):
-            if p in tried:
+        return working, blocked
+    for ctx, p0 in _payload_stream(contexts, payloads_list, char_map, evade,
+                                   recall, broaden):
+        cands = [p0]
+        if prefix and not p0.startswith(prefix) and ("<" in p0 or '"' in p0 or "'" in p0):
+            cands.append(prefix + p0)
+        for p in cands:
+            if (ctx, p) in tried:
                 continue
-            tried.add(p)
+            tried.add((ctx, p))
             pr = send(p)
-            if pr is None or waf.blocked(pr):
+            if pr is None:
+                continue
+            if waf.blocked(pr):
+                blocked += 1
                 continue
             try:
                 body = pr.text
             except Exception:
                 continue
-            if detect.payload_lands(body, p, ctx):
+            ct = pr.headers.get("Content-Type", "")
+            if _payload_landed(body, p, ctx, require_tag=require_tag, ct=ct):
                 working.append(p)
             if len(working) >= 20:
-                return working
-    return working
+                return working, blocked
+    return working, blocked
 
 
-WAF_EVADE_CONTEXTS = ("html", "attribute", "script", "uri")
+def _payload_landed(body, p, ctx, require_tag=False, ct=""):
+    if require_tag:
+        ctl = ct.lower()
+        if ctl and not ("html" in ctl or "svg" in ctl or "xml" in ctl):
+            return False
+    forms = [p]
+    if "%" in p:
+        d1 = unquote(p)
+        if d1 != p:
+            forms.append(d1)
+            d2 = unquote(d1)
+            if d2 != d1:
+                forms.append(d2)
+    for f in forms:
+        if not detect.payload_lands(body, f, ctx):
+            continue
+        if require_tag and not detect.TAG_RE.search(f):
+            continue
+        return True
+    return False
+
+
+WAF_EVADE_CONTEXTS = ("html", "attribute", "script", "uri", "encoded")
 
 
 def _synthetic_refs(contexts):
@@ -104,8 +147,11 @@ def _seen_in(marker, txt):
     return (marker in txt) or (marker.lower() in txt.lower())
 
 
-def _reflecting_marker(send, mk):
-    for m in payloads.marker_shapes(mk):
+def _reflecting_marker(send, mk, recall=False):
+    shapes = payloads.marker_shapes(mk)
+    if not recall:
+        shapes = shapes[:1]
+    for m in shapes:
         r = send(m)
         if r is None:
             continue
@@ -118,7 +164,7 @@ def _reflecting_marker(send, mk):
     return None
 
 
-def _probe_reflection(send, mk, recall=False):
+def _probe_reflection(send, mk, recall=False, allow_shape=True):
     base = send(mk)
     if base is None or (waf.blocked(base) and not recall):
         return None
@@ -126,9 +172,14 @@ def _probe_reflection(send, mk, recall=False):
         bbody = base.text
     except Exception:
         return None
-    if recall and not _seen_in(mk, bbody):
-        alt = _reflecting_marker(send, mk)
+    prefix = ""
+    if allow_shape and not _seen_in(mk, bbody):
+        alt = _reflecting_marker(send, mk, recall)
         if alt is not None:
+            m = alt[0]
+            pos = m.find(mk)
+            if 0 < pos <= 3 and m[:pos].isalnum():
+                prefix = m[:pos]
             mk, base, bbody = alt
 
     def _seen(txt):
@@ -147,7 +198,7 @@ def _probe_reflection(send, mk, recall=False):
             body = bbody
         ct = presp.headers.get("Content-Type", "")
         refs = detect.reflections(body, mk, ct, recall=recall)
-        cmap = detect.char_survival(body, mk, window=win, ci=recall)
+        cmap = detect.char_survival(body, mk, window=win, ci=True)
         status = presp.status_code
         if recall and not refs and reachable:
             body = bbody
@@ -156,14 +207,16 @@ def _probe_reflection(send, mk, recall=False):
             cmap = detect.char_survival(body, mk, window=win, ci=True)
             status = base.status_code
         return {"mode": "normal", "refs": refs,
-                "char_map": cmap, "marker": mk,
+                "char_map": cmap, "marker": mk, "prefix": prefix,
                 "status": status, "body": body,
                 "contexts": _contexts_from(refs),
+                "case_exact": mk in body,
                 "confirmed_any": any(r["confirmed"] for r in refs)}
     if reachable:
         contexts = list(WAF_EVADE_CONTEXTS)
         return {"mode": "waf", "refs": _synthetic_refs(contexts),
                 "char_map": {c: False for c in detect.PROBE_TAIL}, "marker": mk,
+                "prefix": prefix,
                 "status": getattr(presp, "status_code", base.status_code),
                 "body": bbody, "contexts": contexts, "confirmed_any": False}
     return {"mode": "dead"}
@@ -174,8 +227,15 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
     if not pr or pr.get("mode") == "dead":
         return None
     evade_eff = evade or pr["mode"] == "waf"
-    working = _probe_payloads(client, send, payloads_list, pr["contexts"],
-                              pr["char_map"], evade_eff, recall) if pr["refs"] else []
+    broaden = (not recall) and pr["mode"] == "normal" and _raw_breakout(pr["char_map"])
+    if pr["refs"]:
+        working, blocked = _probe_payloads(client, send, payloads_list, pr["contexts"],
+                                           pr["char_map"], evade_eff, recall,
+                                           broaden=broaden,
+                                           prefix=pr.get("prefix", ""),
+                                           require_tag=pr["mode"] == "waf")
+    else:
+        working, blocked = [], 0
     if pr["mode"] == "normal":
         if not recall:
             working = [p for p in working if detect.breaks_survive(p, pr["char_map"])]
@@ -183,8 +243,13 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
             return None
         f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                      pr["status"], pr["body"], pr.get("marker", mk))
+        if not pr.get("case_exact", True) and f["confidence"] == "confirmed":
+            f["confidence"] = "reflected"
+            f["how"] = "reflected-casefold"
         if recall and not working and not pr["confirmed_any"]:
             f["how"] = "recall-reflection"
+        if blocked and not working:
+            f["probe_blocked"] = blocked
         return f
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                  pr["status"], pr["body"], pr.get("marker", mk))
@@ -248,6 +313,9 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
         f = _build_finding(_probe_reflection(send, mk, recall), method, action, name, mk,
                            payloads_list, send, client, evade, recall)
         if f is not None:
+            f["form_fields"] = list(fields)
+            f["form_values"] = {n: _field_default(n, values) for n in fields}
+            f["multipart"] = bool(multipart)
             findings.append(f)
         if blind and send(blind) is not None:
             blind_sent.append({"url": action, "param": name, "method": method})
@@ -257,6 +325,29 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
 REFLECT_HEADERS = ("Referer", "User-Agent", "X-Forwarded-For", "X-Forwarded-Host",
                    "Origin", "True-Client-IP", "X-Real-IP", "X-Api-Version",
                    "From", "X-Wap-Profile")
+
+COOKIE_NAMES = ("xpars", "lang", "language", "locale", "theme", "ref", "redirect",
+                "returnurl", "next", "url", "view", "q", "search", "country",
+                "currency", "sid", "user", "username")
+
+
+def _session_cookie_map(client):
+    jar = {}
+    try:
+        hdr = client.session.headers.get("Cookie")
+    except Exception:
+        hdr = None
+    if hdr:
+        for part in hdr.split(";"):
+            if "=" in part:
+                k, val = part.strip().split("=", 1)
+                jar[k.strip()] = val.strip()
+    try:
+        for c in client.session.cookies:
+            jar[c.name] = c.value
+    except Exception:
+        pass
+    return jar
 
 
 def _header_probe_value(hname, probe):
@@ -280,23 +371,31 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk, recall), "HEADER", url, hname, mk,
+        f = _build_finding(_probe_reflection(send, mk, recall, allow_shape=False),
+                           "HEADER", url, hname, mk,
                            payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
     if cookie_probe:
-        mk = payloads.marker()
+        session_cookies = _session_cookie_map(client)
+        for cname in COOKIE_NAMES:
+            mk = payloads.marker()
 
-        def csend(p):
-            try:
-                return client.get(url, headers={"Cookie": "xpars=" + p})
-            except Exception:
-                return None
+            def csend(p, _c=cname):
+                merged = dict(session_cookies)
+                merged[_c] = p
+                hdr = "; ".join("%s=%s" % (k, v) for k, v in merged.items())
+                try:
+                    return client.get(url, headers={"Cookie": hdr}, cookies=merged)
+                except Exception:
+                    return None
 
-        f = _build_finding(_probe_reflection(csend, mk, recall), "COOKIE", url,
-                           "Cookie:xpars", mk, payloads_list, csend, client, evade, recall)
-        if f is not None:
-            findings.append(f)
+            f = _build_finding(_probe_reflection(csend, mk, recall, allow_shape=False),
+                               "COOKIE", url,
+                               "Cookie:" + cname, mk, payloads_list, csend, client,
+                               evade, recall)
+            if f is not None:
+                findings.append(f)
     return findings
 
 
@@ -685,6 +784,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
     _STOP.clear()
     confirmed = set()
     lock = threading.Lock()
+    stats = {"get_targets": 0, "net_fail": 0, "http_error": 0, "waf_blocked": 0,
+             "worker_error": 0}
 
     def run_get(u):
         if _STOP.is_set():
@@ -699,9 +800,16 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             except Exception:
                 base = None
             if base is None:
+                with lock:
+                    stats["net_fail"] += 1
                 return [], []
-            if not recall and getattr(base, "status_code", 0) >= 400:
-                return [], []
+            code = getattr(base, "status_code", 0)
+            if waf.blocked(base):
+                with lock:
+                    stats["waf_blocked"] += 1
+            elif code >= 400:
+                with lock:
+                    stats["http_error"] += 1
         finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall)
         if crlf and not _STOP.is_set():
             finds = finds + crlf_mod.scan_crlf(client, u)
@@ -719,6 +827,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
     jobs = []
     for u in urls:
         jobs.append(("GET", u))
+    stats["get_targets"] = len(urls)
     for form in post_forms or []:
         jobs.append(("POST", form))
     for form in json_forms or []:
@@ -757,6 +866,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                 finds, blind_sent = fut.result()
             except Exception:
                 finds, blind_sent = [], []
+                with lock:
+                    stats["worker_error"] += 1
             result["findings"].extend(finds)
             result["blind_sent"].extend(blind_sent)
             if on_progress is not None:
@@ -794,4 +905,5 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
         except Exception:
             result["harvest"] = {}
     result["findings"] = dedup_findings(result["findings"])
+    result["coverage"] = stats
     return result

@@ -34,7 +34,7 @@ def _retry_after(resp, attempt):
 
 class Client:
     def __init__(self, timeout=10.0, delay=0.0, headers=None, cookie=None,
-                 user_agent=None, retries=1, proxy=None, verify=True,
+                 user_agent=None, retries=2, proxy=None, verify=True,
                  max_bytes=MAX_BYTES, rps=0.0, verbose=False, logpath=None,
                  jitter=0.0, cookies=None):
         self.timeout = timeout
@@ -120,13 +120,15 @@ class Client:
                     return
             time.sleep(wait)
 
-    def request(self, method, url, data=None, json=None, headers=None, files=None):
+    def request(self, method, url, data=None, json=None, headers=None, files=None,
+                cookies=None):
         self._throttle(url)
         last = None
         for attempt in range(self.retries + 1):
             try:
                 resp = self.session.request(method, url, data=data, json=json,
                                             files=files, headers=headers,
+                                            cookies=cookies,
                                             timeout=self.timeout,
                                             allow_redirects=True, stream=True)
             except Exception as exc:
@@ -155,8 +157,8 @@ class Client:
             raise last
         return last
 
-    def get(self, url, headers=None):
-        return self.request("GET", url, headers=headers)
+    def get(self, url, headers=None, cookies=None):
+        return self.request("GET", url, headers=headers, cookies=cookies)
 
     def post(self, url, data, multipart=False):
         if multipart:

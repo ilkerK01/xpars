@@ -26,6 +26,23 @@ BANNER_ART = (
 )
 
 
+def _build_id():
+    import hashlib
+    d = os.path.dirname(__file__)
+    h = hashlib.sha256()
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".py"))
+    except Exception:
+        return "unknown"
+    for name in names:
+        try:
+            with open(os.path.join(d, name), "rb") as f:
+                h.update(f.read())
+        except Exception:
+            pass
+    return h.hexdigest()[:12]
+
+
 def _enable_vt():
     if os.name != "nt":
         return
@@ -205,7 +222,8 @@ def build_parser():
                    default=None,
                    help="bulgu cikinca aninda detect dosyasina ekle (vars. detect.txt)")
     p.add_argument("--no-prefilter", dest="no_prefilter", action="store_true")
-    p.add_argument("--version", action="version", version="xpars 0.1.0")
+    p.add_argument("--version", action="version",
+                   version="xpars 0.2.0 build " + _build_id())
     p.set_defaults(waf=True)
     return p
 
@@ -401,7 +419,6 @@ def main(argv=None):
                     json_forms.append({"action": u, "fields": fields})
                 else:
                     post_forms.append({"action": u, "fields": fields})
-            targets = []
     json_templates = []
     if args.json_data:
         import json as _json
@@ -619,9 +636,15 @@ def main(argv=None):
             except Exception:
                 pass
 
-    if args.per_host_cap and args.per_host_cap > 0:
+    if args.per_host_cap and args.per_host_cap > 0 and not args.recall:
+        before = len(get_scan_list) + len(dom_list)
         get_scan_list = scanner.cap_per_host(get_scan_list, args.per_host_cap)
         dom_list = scanner.cap_per_host(dom_list, args.per_host_cap)
+        dropped = before - (len(get_scan_list) + len(dom_list))
+        if dropped > 0:
+            print("[kapsam] UYARI: --per-host-cap %d ile %d hedef tarama disi kaldi "
+                  "(hepsi icin --recall ya da --per-host-cap 0)"
+                  % (args.per_host_cap, dropped))
     if args.spray:
         get_scan_list = scanner.spray_order(get_scan_list)
         dom_list = scanner.spray_order(dom_list)
@@ -639,6 +662,19 @@ def main(argv=None):
     interrupted = result.get("interrupted")
     if interrupted:
         _INTERRUPTED = True
+    cov = result.get("coverage") or {}
+    if cov:
+        print("[kapsam] %d GET hedef, %d ag hatasi, %d http>=400, %d waf-blok, %d isci hatasi"
+              % (cov.get("get_targets", 0), cov.get("net_fail", 0),
+                 cov.get("http_error", 0), cov.get("waf_blocked", 0),
+                 cov.get("worker_error", 0)))
+        gt = cov.get("get_targets", 0)
+        if gt and (cov.get("net_fail", 0) + cov.get("worker_error", 0)) >= gt:
+            print("[kapsam] UYARI: hedeflerin tamami hata verdi, tarama guvenilir DEGIL")
+        pb = sum(1 for f in result.get("findings", []) if f.get("probe_blocked"))
+        if pb:
+            print("[kapsam] UYARI: %d parametrede payload WAF'a takildi, o parametreler "
+                  "dogrulanamadi (recall ya da --evade dene)" % pb)
     if args.header_scan and not targets and not interrupted:
         extra = []
         for u in permitted:
@@ -652,7 +688,8 @@ def main(argv=None):
             pages = list(permitted)
         pages = [p for p in pages if sc.permitted(p)]
         get_targets = [t for t in targets if sc.permitted(t)]
-        sfinds, ssent = stored.run(client, get_targets, post_forms, pages)
+        sfinds, ssent = stored.run(client, get_targets, post_forms, pages,
+                                   json_forms=json_forms)
         if sfinds:
             result["findings"] = scanner.dedup_findings(result["findings"] + sfinds)
             print("[stored] %d kalici bulgu, %d enjeksiyon, %d sayfa"
@@ -705,10 +742,18 @@ def main(argv=None):
             print("[dogrulama] Playwright kurulu degil - kesinlik (FP'siz) modu "
                   "atlandi. Kurulum: py -3.11 -m pip install playwright && "
                   "py -3.11 -m playwright install chromium")
+        auth_headers = {}
+        for hv in (args.headers or []):
+            if ":" in hv:
+                hk, hvv = hv.split(":", 1)
+                auth_headers[hk.strip()] = hvv.strip()
+        if args.cookie:
+            auth_headers["Cookie"] = args.cookie
         try:
             csum = confirm.run(result["findings"], result["dom"],
                                timeout=args.confirm_timeout, capture=True,
-                               storage_state=session_state)
+                               storage_state=session_state,
+                               auth_headers=auth_headers or None)
         except Exception as exc:
             sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
                              % type(exc).__name__)
@@ -722,8 +767,12 @@ def main(argv=None):
                   % (csum["confirmed"], csum["candidates"],
                      csum["dom_confirmed"], csum["dom_candidates"]))
         if args.confirmed_only:
-            result["findings"] = [f for f in result["findings"] if f.get("verified")]
-            result["dom"] = [d for d in result["dom"] if d.get("verified")]
+            if csum.get("supported"):
+                result["findings"] = [f for f in result["findings"] if f.get("verified")]
+                result["dom"] = [d for d in result["dom"] if d.get("verified")]
+            else:
+                print("[dogrulama] UYARI: --confirmed-only istendi ama dogrulama "
+                      "calismadi; bulgular DUSURULMEDI, hepsi dogrulanmamis raporlaniyor")
     split = _detect_split(scanner.dedup_findings(result.get("findings", [])))
     if split:
         conf_path, nunv, nver = split

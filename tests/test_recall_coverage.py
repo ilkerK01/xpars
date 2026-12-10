@@ -115,14 +115,18 @@ def test_hard_coverage_matrix(hard):
 
 
 def test_recall_catches_casefolded_reflection(hard):
-    normal = _names(_find(hard, "/casefold?q=1", False))
+    nres = _find(hard, "/casefold?q=1", False)
+    normal = _names(nres)
     recall = _names(_find(hard, "/casefold?q=1", True))
-    assert "q" not in normal, "normal case-fold yansimayi yakaladi, ground truth yanlis"
+    assert "q" in normal, "normal case-fold yansimayi KACIRDI"
     assert "q" in recall, "recall case-fold yansimayi KACIRDI"
+    qf = [f for f in nres["findings"] if f["param"] == "q"]
+    assert qf and qf[0]["confidence"] != "confirmed", \
+        "case-fold yansima confirmed olmamali (payload buyuk harfte calismaz)"
 
 
 def test_recall_catches_shape_filtered_reflection(hard):
     normal = _names(_find(hard, "/shapefilter?id=1", False))
     recall = _names(_find(hard, "/shapefilter?id=1", True))
-    assert "id" not in normal, "normal sekil-filtreli yansimayi yakaladi, ground truth yanlis"
+    assert "id" in normal, "normal sekil-filtreli yansimayi KACIRDI"
     assert "id" in recall, "recall sekil-filtreli yansimayi KACIRDI"

@@ -24,6 +24,14 @@ BLOCK_MARKERS = [
     "blocked by", "reference #",
 ]
 
+STRONG_BLOCK = [
+    "request rejected", "the requested url was rejected",
+    "this request was blocked", "this request has been blocked",
+    "you have been blocked", "sorry, you have been blocked",
+    "attention required! | cloudflare", "access to this page has been denied",
+    "your request has been blocked",
+]
+
 
 def fingerprint(resp):
     found = []
@@ -70,12 +78,15 @@ def blocked(resp):
         return False
     if code in (403, 406, 429):
         return True
+    try:
+        body = resp.text or ""
+    except Exception:
+        body = ""
+    low = body[:4000].lower()
     if code == 503:
-        try:
-            body = (resp.text or "").lower()
-        except Exception:
-            body = ""
-        return any(m in body for m in BLOCK_MARKERS)
+        return any(m in low for m in BLOCK_MARKERS)
+    if len(body) <= 3000 and any(m in low for m in STRONG_BLOCK):
+        return True
     return False
 
 
