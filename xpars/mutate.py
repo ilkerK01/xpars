@@ -32,6 +32,17 @@ def _spaces_to_slash(s):
     return re.sub(r"<([A-Za-z][A-Za-z0-9]*)\s+", lambda m: "<" + m.group(1) + "/", s, count=1)
 
 
+_HANDLER_IN = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
+
+
+def _entity_parens(s):
+    if "<script" in s.lower() or not _HANDLER_IN.search(s):
+        return None
+    if "(" not in s and ")" not in s:
+        return None
+    return s.replace("(", "&#40;").replace(")", "&#41;")
+
+
 def _space_variants(s):
     out = []
     for sep in ("\t", "\x0c", "\n", "/"):
@@ -113,6 +124,7 @@ def variants(payload, char_map=None):
 
     add(_case_mix(payload))
     add(_spaces_to_slash(payload))
+    add(_entity_parens(payload))
     for v in _space_variants(payload):
         add(v)
     add(_backtick_call(payload))
