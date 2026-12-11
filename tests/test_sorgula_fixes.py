@@ -1,4 +1,55 @@
-from xpars import confirm, detect, payloads, refine, stored, waf
+from xpars import confirm, detect, mutate, payloads, refine, stored, waf
+
+
+def test_strict_context_bare_tag_inert():
+    assert detect.payload_lands("<textarea><svg onload=alert(1)></textarea>",
+                                "<svg onload=alert(1)>", "rcdata") is False
+    assert detect.payload_lands("<!-- <svg onload=alert(1)> -->",
+                                "<svg onload=alert(1)>", "comment") is False
+
+
+def test_strict_context_breakout_lands():
+    assert detect.payload_lands("<textarea></textarea><svg onload=alert(1)>",
+                                "</textarea><svg onload=alert(1)>", "rcdata") is True
+    assert detect.payload_lands("<!-- --><svg onload=alert(1)>",
+                                "--><svg onload=alert(1)>", "comment") is True
+
+
+def test_tag_handler_no_page_markup_fp():
+    assert detect.payload_lands("<body onload=init()>x",
+                                "<body onload=alert(1)>", None) is False
+    assert detect.payload_lands("<div><body onload=alert(1)></div>",
+                                "<body onload=alert(1)>", None) is True
+
+
+def test_case_mix_preserves_js_identifiers():
+    for v in mutate.variants("<svg onload=alert(1)>"):
+        if v != v.lower() and "<" in v:
+            assert "alert" in v, v
+    for v in mutate.variants("<img src=x onerror=alert(String.fromCharCode(88))>"):
+        assert "fromcharcode" not in v.lower() or "fromCharCode" in v
+
+
+def test_backslash_escape_payload_present():
+    sc = payloads.CONTEXT_PAYLOADS["script"]
+    assert any(p.startswith("\\'") or p.startswith('\\"') for p in sc)
+
+
+def test_noembed_noframes_are_rcdata():
+    for body in ("<noembed>MARK</noembed>", "<noframes>MARK</noframes>"):
+        r = detect.reflections(body, "MARK")
+        assert r and r[0]["context"] == "rcdata", body
+
+
+def test_attribute_has_onerror_and_jsbreak():
+    at = payloads.CONTEXT_PAYLOADS["attribute"]
+    assert any("onerror=" in p for p in at)
+    assert any(p.startswith("');") or p.startswith('");') for p in at)
+
+
+def test_confirm_template_maps_to_csti():
+    out = confirm._payloads_for("template", "M")
+    assert any("constructor" in p for p in out)
 
 
 class _Resp:
@@ -155,6 +206,29 @@ def test_normalize_ipv6_keeps_brackets():
 def test_confirm_has_multifield_post():
     assert "_FORM_POST_MULTI_JS" in dir(confirm)
     assert "for(const" in confirm._FORM_POST_MULTI_JS
+
+
+def test_noscript_xmp_are_rcdata():
+    for body in ("<noscript>MARK</noscript>", "<xmp>MARK</xmp>"):
+        r = detect.reflections(body, "MARK")
+        assert r and r[0]["context"] == "rcdata", body
+
+
+def test_rcdata_payloads_cover_noscript_xmp():
+    rc = payloads.CONTEXT_PAYLOADS["rcdata"]
+    assert any("</noscript>" in p for p in rc)
+    assert any("</xmp>" in p for p in rc)
+
+
+def test_script_block_comment_breakouts_present():
+    sc = payloads.CONTEXT_PAYLOADS["script"]
+    assert any(p.startswith("*/") for p in sc)
+    assert "</script><script>alert(1)</script>" in sc
+
+
+def test_default_has_polyglot():
+    joined = "\n".join(payloads.DEFAULT)
+    assert "</title></style></textarea></script></xmp>" in joined
 
 
 def test_stored_payloads_have_markers_and_shapes():

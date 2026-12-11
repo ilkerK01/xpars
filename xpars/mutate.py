@@ -7,11 +7,20 @@ _CALL_RE = re.compile(r"\b(alert|confirm|prompt)\s*\(")
 _FN_RE = re.compile(r"\b(alert|confirm|prompt)\b")
 
 
+_KEEP_IDENT = re.compile(r"(?i)\b(?:alert|confirm|prompt|eval|Function|setTimeout"
+                         r"|setInterval|fromCharCode|String|document|cookie|domain)\b")
+
+
 def _case_mix(s):
+    keep = set()
+    for m in _KEEP_IDENT.finditer(s):
+        keep.update(range(m.start(), m.end()))
     out = []
     upper = True
-    for ch in s:
-        if ch.isalpha():
+    for i, ch in enumerate(s):
+        if i in keep:
+            out.append(ch)
+        elif ch.isalpha():
             out.append(ch.upper() if upper else ch.lower())
             upper = not upper
         else:

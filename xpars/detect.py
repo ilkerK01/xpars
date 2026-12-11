@@ -65,6 +65,10 @@ SPECIAL = (
     ("<style", "</style", "style"),
     ("<textarea", "</textarea", "rcdata"),
     ("<title", "</title", "rcdata"),
+    ("<noscript", "</noscript", "rcdata"),
+    ("<xmp", "</xmp", "rcdata"),
+    ("<noembed", "</noembed", "rcdata"),
+    ("<noframes", "</noframes", "rcdata"),
 )
 
 
@@ -86,6 +90,9 @@ def _enclosing_special(low, idx):
 
 URI_ATTRS = ("href", "src", "action", "formaction", "data", "poster",
              "background", "cite", "longdesc", "xlink:href")
+
+_EXEC_TOKENS = (r"(?:alert|confirm|prompt|eval|Function|setTimeout|setInterval"
+                r"|fromCharCode|\[\s*[\"'/]|`)")
 
 JS_SCRIPT_TYPES = ("", "text/javascript", "application/javascript", "module",
                    "text/ecmascript", "application/ecmascript", "text/jscript",
@@ -364,9 +371,11 @@ def payload_lands(body, payload, context=None):
     has_tag = bool(TAG_RE.search(p))
     breaks = any(c in p for c in "<>\"'`") if context is None else ("<" in p)
     strict = context in NEEDS_BREAKOUT
+    has_breakout = "</" in p or "-->" in p or "--!>" in p
+    land_tag = has_breakout if strict else has_tag
     if context == "script" and p in body and _script_quote_breaks(body, p):
         return True
-    if p in body and (has_tag or (breaks and not strict)):
+    if p in body and (land_tag or (breaks and not strict)):
         if context == "script":
             if _script_quote_breaks(body, p):
                 return True
@@ -378,12 +387,12 @@ def payload_lands(body, payload, context=None):
         rx = re.compile(r"<[^<>]*" + re.escape(handler_txt) + r"\s*=", re.IGNORECASE)
         if rx.search(body):
             return True
-    if tag_name and handler_txt:
-        rx = re.compile("<" + re.escape(tag_name) + r"[^<>\"'&]*" + re.escape(handler_txt)
-                        + r"\s*=", re.IGNORECASE)
+    if tag_name and handler_txt and not strict:
+        rx = re.compile("<" + re.escape(tag_name) + r"[^<>]*?" + re.escape(handler_txt)
+                        + r"\s*=\s*[\"'`]?[^<>]*?" + _EXEC_TOKENS, re.IGNORECASE)
         if rx.search(body):
             return True
-    if tag_name and scheme:
+    if tag_name and scheme and not strict:
         rx = re.compile("<" + re.escape(tag_name) + r"[^<>\"'&]*javascript:", re.IGNORECASE)
         if rx.search(body):
             return True

