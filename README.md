@@ -91,7 +91,8 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
     Etkileşim adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
   - Bekçi: bir sayfa işi `--stall-limit` sn (vars. 60 ya da 6 x `--confirm-timeout`)
     ilerlemezse tarayıcı öldürülür. `--state` verilmişse süreç 75 koduyla çıkar; aynı komut
-    `--resume` ile yeniden koşunca takılan sayfa atlanır, keşif (`--crawl`, `--render`)
+    `--resume` ile yeniden koşunca takılan sayfa (o sayfanın statik DOM adayları dahil)
+    atlanır, biten doğrulamalar (bulgu, DOM izleme, statik DOM) yeniden yapılmaz, keşif (`--crawl`, `--render`)
     `<state>.kesif.json` önbelleğinden gelir, statik DOM geçişi tekrarlanmaz. Render takıldıysa
     `<state>.render-takildi` işareti yazılır ve devamda render atlanır. `--state` yoksa
     yeni tarayıcıyla sıradaki sayfadan sürülür; o da 30 sn içinde toparlanmazsa süreç 75

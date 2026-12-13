@@ -5,7 +5,6 @@ import os
 import re
 import secrets
 import subprocess
-import sys
 import threading
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -1592,12 +1591,30 @@ def finding_key(f):
                             f.get("param", ""), f.get("context", ""))
 
 
+STATIC_FIELDS = CONFIRM_FIELDS + ("poc", "verified_via")
+
+
+def static_key(d):
+    return "STATIK %s %s %s" % ((d.get("url") or "").split("#")[0],
+                                ",".join(sorted(str(x) for x in d.get("sources") or [])),
+                                ",".join(sorted(str(x) for x in d.get("sinks") or []))[:300])
+
+
+def _key_url(k):
+    k = str(k or "")
+    if not k.startswith("http"):
+        parts = k.split(" ", 2)
+        k = parts[1] if len(parts) > 1 else ""
+    return k.split("#")[0]
+
+
 def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         storage_state=None, auth_headers=None, dom_wait=2000, pages=None,
         taint_per_host=40, dom_brute_cap=30, on_progress=None, user_agent=None,
         extra_headers=None, rps=0.0, done_confirm=None, on_confirm=None,
         done_pages=None, on_page=None, stall_limit=None, stall_exit=None,
-        on_confirm_start=None, on_page_start=None, stall_hard=False) -> dict:
+        on_confirm_start=None, on_page_start=None, stall_hard=False,
+        stalled=None) -> dict:
     dom = dom if dom is not None else []
     done_confirm = done_confirm or {}
     done_pages = done_pages or {}
@@ -1716,8 +1733,23 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             brute.append(d)
         brute = brute[:dom_brute_cap] if dom_brute_cap else brute
         summary["dom_candidates"] = len(brute) + summary["taint_hits"]
+        hung = {_key_url(k) for k in stalled or []}
         for d in brute:
+            k = static_key(d)
+            if k in done_confirm:
+                d.update(done_confirm[k])
+                summary["resumed"] += 1
+                if d.get("verified"):
+                    summary["dom_confirmed"] += 1
+                continue
+            if (d.get("url") or "").split("#")[0] in hung:
+                d["verified"] = False
+                d["verify_skip"] = "bu sayfada tarayici takildi, atlandi"
+                runlog.get().event("takildi-atlandi", u=d.get("url"), yer="dom-statik")
+                continue
             eng = box.get()
+            if on_confirm_start:
+                on_confirm_start(k)
             eng.begin(d.get("url"))
             try:
                 if eng.confirm_dom(d):
@@ -1729,9 +1761,14 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                 runlog.get().error("dom-statik", exc, url=d.get("url"))
             finally:
                 eng.end()
+            if eng._killed:
+                d["verify_skip"] = "tarayici takildi, sayfa atlandi"
+                hung.add((d.get("url") or "").split("#")[0])
             runlog.get().event("dom-statik", u=d.get("url"), kaynak=d.get("sources"),
                                sink=d.get("sinks"), verified=bool(d.get("verified")),
                                poc=d.get("poc"), note=d.get("note"))
+            if on_confirm:
+                on_confirm(k, {x: d[x] for x in STATIC_FIELDS if x in d})
             if on_progress:
                 on_progress(d)
     except KeyboardInterrupt:

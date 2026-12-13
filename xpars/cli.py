@@ -998,7 +998,8 @@ def _main(argv=None):
                                                  else None),
                                stall_limit=args.stall_limit,
                                stall_exit=_stall_exit_fn(st),
-                               stall_hard=st is not None)
+                               stall_hard=st is not None,
+                               stalled=(st.stalled if st is not None else None))
         except Exception as exc:
             sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
                              % type(exc).__name__)

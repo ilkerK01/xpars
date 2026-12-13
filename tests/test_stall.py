@@ -19,12 +19,28 @@ HANG = (b"<html><body><script>setTimeout(function(){while(true){}},300);"
         b"</script></body></html>")
 
 
+LS = (b"<html><body><div id=o></div><script>var v=localStorage.getItem('q');"
+      b"if(v){document.getElementById('o').innerHTML=v}</script></body></html>")
+LSHANG = (b"<html><body><div id=o></div><script>var v=localStorage.getItem('q');"
+          b"if(v){setTimeout(function(){while(true){}},300)}"
+          b"setTimeout(function(){document.getElementById('o').innerHTML=v},2000)"
+          b"</script></body></html>")
+
+
 class H(BaseHTTPRequestHandler):
+    hits = {}
+
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        if self.path.startswith("/poll"):
+        k = self.path.split("?")[0]
+        type(self).hits[k] = type(self).hits.get(k, 0) + 1
+        if self.path.startswith("/lshang"):
+            b, ct = LSHANG, "text/html"
+        elif self.path.startswith("/ls"):
+            b, ct = LS, "text/html"
+        elif self.path.startswith("/poll"):
             b, ct = b"{}", "application/json"
         elif self.path.startswith("/hang"):
             b, ct = HANG, "text/html"
@@ -252,3 +268,44 @@ def test_payload_waf_streak_cutoff():
     finally:
         s.shutdown()
         scanner._WAF_CUTS.clear()
+
+
+def test_static_dom_skips_url_that_stalled_before(srv):
+    dom = [{"url": srv + "/lshang?q=1", "sources": ["localstorage"], "sinks": ["innerhtml"]}]
+    t0 = time.time()
+    s = confirm.run([], dom, stalled=[srv + "/lshang?q=1"], stall_limit=12)
+    assert time.time() - t0 < 30
+    assert dom[0]["verified"] is False and "takildi" in dom[0]["verify_skip"]
+    assert s.get("browser_restarts", 0) == 0
+
+
+@NEEDS_PW
+def test_cli_resume_keeps_static_dom_results_and_skips_hung_page(srv, tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    lst = tmp_path / "u.txt"
+    lst.write_text(srv + "/ls?q=1\n" + srv + "/lshang?q=1\n", encoding="utf-8")
+    state = str(tmp_path / "st.jsonl")
+    out = str(tmp_path / "o.json")
+    env = dict(os.environ)
+    base = [sys.executable, "-m", "xpars", "--urls", str(lst), "--no-waf", "--timeout", "5",
+            "--rps", "2", "--stall-limit", "12", "--state", state, "-o", out,
+            "--run-dir", str(tmp_path / "runs")]
+    cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r1 = _run(base, cwd, env)
+    assert r1.returncode == 75, r1.stderr[-800:]
+    recs = [json.loads(x) for x in open(state, encoding="utf-8") if x.strip()]
+    assert any(r.get("t") == "confirm" and str(r.get("k")).startswith("STATIK ")
+               and "/ls?" in r["k"] for r in recs), recs[-6:]
+    before = dict(H.hits)
+    r2 = subprocess.run(base + ["--resume"], cwd=cwd, env=env, capture_output=True,
+                        text=True, timeout=300, errors="replace")
+    assert r2.returncode == 0, r2.stderr[-800:]
+    assert H.hits.get("/ls", 0) == before.get("/ls", 0), "devamda statik DOM dogrulamasi yeniden yapildi"
+    res = json.load(open(out, encoding="utf-8"))
+    ls = [d for d in res.get("dom", []) if "/ls?" in d.get("url", "")]
+    hang = [d for d in res.get("dom", []) if "/lshang?" in d.get("url", "")]
+    assert ls and ls[0].get("verified"), res.get("dom")
+    assert hang and not hang[0].get("verified") and hang[0].get("verify_skip"), hang
