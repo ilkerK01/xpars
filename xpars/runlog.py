@@ -132,15 +132,15 @@ def _versions():
     return out
 
 
-def _code_digest():
+def _code_digest(here=None):
     import hashlib
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = here or os.path.dirname(os.path.abspath(__file__))
     h = hashlib.sha1()
     try:
         for name in sorted(os.listdir(here)):
             if name.endswith(".py"):
                 with open(os.path.join(here, name), "rb") as f:
-                    h.update(name.encode() + b"\0" + f.read())
+                    h.update(name.encode() + b"\0" + f.read().replace(b"\r\n", b"\n"))
         return h.hexdigest()[:12]
     except Exception:
         return None

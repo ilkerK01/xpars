@@ -73,6 +73,18 @@ def _all_text(path):
     return out
 
 
+def test_code_digest_ignores_line_endings(tmp_path):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    (a / "m.py").write_bytes(b"x = 1\ny = 2\n")
+    (b / "m.py").write_bytes(b"x = 1\r\ny = 2\r\n")
+    assert runlog._code_digest(str(a)) == runlog._code_digest(str(b))
+    (b / "m.py").write_bytes(b"x = 1\r\ny = 3\r\n")
+    assert runlog._code_digest(str(a)) != runlog._code_digest(str(b))
+
+
 def test_mask_url_hides_secrets_keeps_payloads():
     u = "https://u:pw@h.test/a?token=abc123&q=1&session_id=zz&key=%3Csvg%3E&page=2"
     m = runlog.mask_url(u)
