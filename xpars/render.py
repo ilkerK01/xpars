@@ -4,7 +4,7 @@ import time
 
 from urllib.parse import urlencode
 
-from . import refine
+from . import refine, runlog
 
 _LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
@@ -122,6 +122,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             host_count[h] = host_count.get(h, 0) + 1
             captured = set()
             page = ctx.new_page()
+            runlog.get().watch_page(page)
             page.on("request", lambda req, c=captured: c.add((req.resource_type, req.url)))
             links, forms = [], []
             try:

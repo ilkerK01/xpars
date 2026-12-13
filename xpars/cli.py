@@ -9,7 +9,8 @@ from urllib.parse import parse_qsl, urlsplit
 
 from . import (blind, burp, confirm, crawl, dirscan, discover as discover_mod, domtaint,
                http, params as paramlib, passive, payloads, refine, render, report,
-               scanner, scope, session as session_mod, state as state_mod, stored, waf)
+               runlog, scanner, scope, session as session_mod, state as state_mod, stored,
+               waf)
 
 _GREEN = "\033[92m"
 _RED = "\033[91m"
@@ -234,6 +235,11 @@ def build_parser():
     p.add_argument("--html", dest="html_output")
     p.add_argument("-o", "--output", dest="output")
     p.add_argument("--log", dest="logpath")
+    p.add_argument("--run-dir", dest="run_dir",
+                   help="kosu kayitlarinin kok klasoru (vars. ~/.xpars/runs); her kosu "
+                        "kendi alt klasorune karar, istek, dogrulama, hata ve ozet yazar")
+    p.add_argument("--no-runlog", dest="no_runlog", action="store_true",
+                   help="kosu kaydi klasoru olusturma")
     p.add_argument("--detect", dest="detectpath", nargs="?", const="detect.txt",
                    default=None,
                    help="bulgu cikinca aninda detect dosyasina ekle (vars. detect.txt)")
@@ -298,7 +304,46 @@ def _safe_stdout():
             pass
 
 
+def _start_runlog(args, argv, label):
+    if args.no_runlog or (os.environ.get(runlog.ENV_OFF) and not args.run_dir):
+        return
+    try:
+        rl = runlog.start(args.run_dir or runlog.default_root(),
+                          sys.argv[1:] if argv is None else argv, label)
+    except Exception as exc:
+        sys.stderr.write("[uyari] kosu kaydi acilamadi: %s\n" % type(exc).__name__)
+        return
+    rl.tee()
+    print("[kayit] %s" % rl.path)
+
+
 def main(argv=None):
+    status = "coktu"
+    try:
+        code = _main(argv)
+        rl = runlog.get()
+        status = getattr(rl, "status_hint", None) or ("kesildi" if _INTERRUPTED
+                                                       else "tamamlandi")
+        return code
+    except KeyboardInterrupt:
+        status = "kesildi (Ctrl+C)"
+        raise
+    except BaseException as exc:
+        if not isinstance(exc, SystemExit):
+            runlog.get().error("cokme", exc)
+        raise
+    finally:
+        rl = runlog.get()
+        if rl.active:
+            path = rl.path
+            runlog.stop(status, getattr(rl, "summary", None))
+            try:
+                sys.stderr.write("[kayit] ozet: %s\n" % os.path.join(path, "ozet.md"))
+            except Exception:
+                pass
+
+
+def _main(argv=None):
     global _INTERRUPTED
     _INTERRUPTED = False
     _safe_stdout()
@@ -334,6 +379,7 @@ def main(argv=None):
     if not permitted:
         print("izinli hedef yok (kapsam disi)")
         return 2
+    _start_runlog(args, argv, refine.host(permitted[0]) if permitted else "")
     if args.shuffle:
         random.shuffle(permitted)
     session_state = None
@@ -912,6 +958,19 @@ def main(argv=None):
         print(report.render(result))
     except Exception:
         pass
+    rl = runlog.get()
+    if rl.active:
+        try:
+            rl.save_result(report.to_json(result))
+        except Exception as exc:
+            rl.error("sonuc-yazimi", exc)
+        fs = result.get("findings", [])
+        ds = result.get("dom", [])
+        rl.summary = {"bulgu": len(fs), "dogrulanan": sum(1 for f in fs if f.get("verified")),
+                      "dom": len(ds), "dom_dogrulanan": sum(1 for d in ds if d.get("verified")),
+                      "dogrulama": result.get("confirm"),
+                      "kapsam": result.get("coverage")}
+        rl.status_hint = "kesildi" if interrupted else "tamamlandi"
     if args.output:
         try:
             with open(args.output, "w", encoding="utf-8") as f:

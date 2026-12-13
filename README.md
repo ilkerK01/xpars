@@ -178,6 +178,29 @@ Genişletilmiş yetenekler:
 - Varsayılan User-Agent bir masaüstü Chrome dizesidir; programın istediği tanıtıcı için
   `--user-agent` ya da `-H` kullanılır.
 
+### Koşu kaydı
+
+Her tarama `~/.xpars/runs/<tarih-saat>_<host>/` altına kendi kaydını bırakır (kök
+`--run-dir` ya da `XPARS_RUNS` ile değişir, `--no-runlog` kapatır). Son koşunun yolu
+`~/.xpars/runs/SON.txt` dosyasındadır. Dosyalar satır satır yazılır; süreç öldürülse de
+o ana kadarki kayıt kalır.
+
+- `ozet.md`: komut, commit ve kod özeti, süre, bitiş durumu, istek ve durum kodu sayıları,
+  parametre kararlarının dağılımı ve **yakın kaçaklar**: yansıyıp ham `<`/tırnak taşıdığı
+  halde bulgu çıkmayan parametreler, bütçesi biten parametreler, WAF engelleri, tespit
+  edilip tarayıcıda doğrulanmayanlar, görülüp doğrulanamayan DOM akışları.
+- `olaylar.jsonl`: her parametre için karar ve nedeni (`bulgu`, `yansima-yok`,
+  `yansidi-kirilma-yok`, `prob-yansimadi`, `waf-taban-engeli`, `yanit-yok`), bağlam,
+  ham kalan karakterler, gönderilen yük sayısı, yanıttan kesit; her tarayıcı doğrulaması;
+  her DOM izleme sayfasının kaynak, sink, kaçış ve sonuç izi; hatalar.
+- `istekler.jsonl`: her HTTP isteği (yöntem, URL, durum, süre, bayt); `B-` önekli
+  satırlar tarayıcının aldığı yanıtlardır.
+- `konsol.txt`, `sonuc.json`, `hatalar.log` (istisna ve iz), `calisma.json` (sürüm,
+  pid, durum: `tamamlandi`, `kesildi`, `coktu`; `calisiyor` kalmışsa süreç sert
+  öldürülmüştür).
+- Cookie, `Authorization` ve token/şifre adlı parametre değerleri `***` ile maskelenir.
+  Büyük taramada `istekler.jsonl` onlarca MB olabilir.
+
 Bayraklar xss0r ile hizalı: `--get`, `--urls`, `--payloads`, `--shuffle`, `--clear`,
 `-t/--threads`, `--delay`, `--timeout`, `--blind`, `-H/--header`, `--cookie`,
 `--user-agent`, `--scope`, `--exclude`, `-o/--output`.

@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 
 import requests
 
+from . import runlog
+
 MAX_BYTES = 8_000_000
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -85,7 +87,17 @@ class Client:
             resp._content = raw[:self.max_bytes]
             resp._content_consumed = True
 
-    def _log(self, method, url, status):
+    def _log(self, method, url, status, t0=None, resp=None):
+        rl = runlog.get()
+        if rl.active:
+            ms = int((time.monotonic() - t0) * 1000) if t0 else None
+            size = None
+            if resp is not None:
+                try:
+                    size = len(resp._content or b"")
+                except Exception:
+                    size = None
+            rl.request(method, url, status, ms, size)
         if not self.verbose and self._logfh is None:
             return
         try:
@@ -127,6 +139,7 @@ class Client:
         self._throttle(url)
         last = None
         for attempt in range(self.retries + 1):
+            t0 = time.monotonic()
             try:
                 resp = self.session.request(method, url, data=data, json=json,
                                             files=files, headers=headers,
@@ -135,11 +148,11 @@ class Client:
                                             allow_redirects=True, stream=True)
             except Exception as exc:
                 last = exc
-                self._log(method, url, "err: " + type(exc).__name__)
+                self._log(method, url, "err: " + type(exc).__name__, t0)
                 continue
             if resp.status_code in (429, 502, 503, 504) and attempt < self.retries:
                 wait = _retry_after(resp, attempt)
-                self._log(method, url, "%d retry" % resp.status_code)
+                self._log(method, url, "%d retry" % resp.status_code, t0)
                 try:
                     resp.close()
                 except Exception:
@@ -148,7 +161,7 @@ class Client:
                 time.sleep(wait)
                 continue
             self._read_capped(resp)
-            self._log(method, url, resp.status_code)
+            self._log(method, url, resp.status_code, t0, resp)
             pause = self.delay
             if self.jitter:
                 pause += random.uniform(0, self.jitter)

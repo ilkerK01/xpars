@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import html as htmllib
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
+
+os.environ["XPARS_NO_RUNLOG"] = "1"
 
 
 class VulnHandler(BaseHTTPRequestHandler):

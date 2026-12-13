@@ -7,7 +7,7 @@ import threading
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from . import crlf as crlf_mod
-from . import detect, domtaint, harvest, params, payloads, refine, waf
+from . import detect, domtaint, harvest, params, payloads, refine, runlog, waf
 
 DOM_HASH_SOURCES = ("location.hash", "location.href", "document.url",
                     "document.documenturi")
@@ -146,6 +146,8 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                     return working, blocked
                 pr = send(p)
                 sent += 1
+                if stats is not None:
+                    stats["sent"] = sent
                 cache[p] = pr
                 if _is_block(pr, base_code):
                     blocked += 1
@@ -259,17 +261,22 @@ def _split_probe(send, mk, recall=False, base_code=None):
             "confirmed_any": any(r["confirmed"] for r in refs), "split": True}
 
 
+def _dead(why, resp=None):
+    return {"mode": "dead", "why": why,
+            "status": getattr(resp, "status_code", None) if resp is not None else None}
+
+
 def _probe_reflection(send, mk, recall=False, allow_shape=True):
     base = send(mk)
     if base is None:
-        return None
+        return _dead("yanit-yok")
     try:
         bbody = base.text
     except Exception:
-        return None
+        return _dead("govde-okunamadi", base)
     natural = mk in (bbody or "") and not _block_text(bbody)
     if waf.blocked(base) and not recall and not natural:
-        return None
+        return _dead("waf-taban-engeli", base)
     base_code = getattr(base, "status_code", None) if natural else None
     prefix = ""
     if allow_shape and not _seen_in(mk, bbody):
@@ -287,7 +294,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
         return (mk in txt) or (recall and mk.lower() in txt.lower())
 
     if waf.blocked(base) and recall and not _seen(bbody):
-        return None
+        return _dead("waf-taban-engeli", base)
     reachable = _seen(bbody)
     win = 200 if recall else None
     presp = send(detect.probe_value(mk))
@@ -319,7 +326,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
                 "char_map": cmap, "marker": mk, "prefix": prefix,
                 "status": status, "body": body,
                 "contexts": _contexts_from(refs),
-                "case_exact": mk in body,
+                "case_exact": mk in body, "reachable": reachable,
                 "confirmed_any": any(r["confirmed"] for r in refs)}
     if reachable:
         sp = _split_probe(send, mk, recall, base_code)
@@ -334,12 +341,59 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
                 "prefix": prefix,
                 "status": getattr(presp, "status_code", base.status_code),
                 "body": bbody, "contexts": contexts, "confirmed_any": False}
-    return {"mode": "dead"}
+    return _dead("yansima-yok", base)
+
+
+def _log_param(pr, method, url, param, verdict, f=None, pstats=None, working=(),
+               blocked=0):
+    rl = runlog.get()
+    if not rl.active:
+        return
+    try:
+        pr = pr or {}
+        ev = {"m": method, "u": url, "p": param, "karar": verdict,
+              "mode": pr.get("mode"), "kod": pr.get("status")}
+        if pr.get("why"):
+            ev["neden"] = pr["why"]
+        if pr.get("mode") not in (None, "dead"):
+            cm = pr.get("char_map") or {}
+            ev["ctx"] = list(pr.get("contexts") or [])
+            ev["ham"] = "".join(c for c, v in cm.items() if v)
+            ev["ct"] = pr.get("ctype")
+            if pr.get("split"):
+                ev["split"] = True
+            if pr.get("waf_split"):
+                ev["waf_split"] = True
+            if pr.get("prefix"):
+                ev["onek"] = pr["prefix"]
+            if pr.get("base_code"):
+                ev["taban_kod"] = pr["base_code"]
+            if verdict != "bulgu" or (f and f.get("confidence") != "confirmed"):
+                sn = runlog.snippet(pr.get("body") or "", pr.get("marker") or "")
+                if sn:
+                    ev["kesit"] = sn
+        if pstats is not None:
+            ev["gonderilen"] = pstats.get("sent", 0)
+            if pstats.get("budget_exhausted"):
+                ev["butce_bitti"] = True
+        if blocked:
+            ev["engellenen"] = blocked
+        if working:
+            ev["calisan"] = len(working)
+            ev["ilk_calisan"] = working[0]
+        if f:
+            ev["sev"] = f.get("severity")
+            ev["conf"] = f.get("confidence")
+            ev["how"] = f.get("how")
+        rl.event("param", **ev)
+    except Exception:
+        pass
 
 
 def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evade,
                    recall=False):
     if not pr or pr.get("mode") == "dead":
+        _log_param(pr, method, url, param, (pr or {}).get("why") or "yanit-yok")
         return None
     evade_eff = evade or pr["mode"] == "waf" or bool(pr.get("waf_split"))
     broaden = (not recall) and pr["mode"] == "normal" \
@@ -373,6 +427,10 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
         working, blocked = [], 0
     if pr["mode"] == "normal":
         if not (pr["confirmed_any"] or working or (recall and pr["refs"])):
+            _log_param(pr, method, url, param,
+                       "yansidi-kirilma-yok" if pr["refs"] else
+                       ("prob-yansimadi" if pr.get("reachable") else "yansima-yok"),
+                       pstats=pstats, blocked=blocked)
             return None
         f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                      pr["status"], pr["body"], pr.get("marker", mk))
@@ -393,6 +451,7 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
             f["how"] = "recall-reflection"
         if blocked and not working:
             f["probe_blocked"] = blocked
+        _log_param(pr, method, url, param, "bulgu", f, pstats, working, blocked)
         return f
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                  pr["status"], pr["body"], pr.get("marker", mk))
@@ -407,6 +466,7 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
         f["how"] = "reflected-behind-waf"
         f["severity"] = "low"
         f["confidence"] = "behind-waf"
+    _log_param(pr, method, url, param, "bulgu", f, pstats, working, blocked)
     return f
 
 
@@ -1061,7 +1121,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             done += 1
             try:
                 finds, blind_sent = fut.result()
-            except Exception:
+            except Exception as exc:
+                runlog.get().error("tarama-isi", exc, hedef=str(futures.get(fut))[:300])
                 finds, blind_sent = [], []
                 with lock:
                     stats["worker_error"] += 1

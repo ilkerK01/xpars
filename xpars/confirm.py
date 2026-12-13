@@ -6,7 +6,7 @@ import secrets
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import domtaint, params
+from . import domtaint, params, runlog
 
 _MARK_CALL_RE = re.compile(
     r"(?:(?<=%[0-9A-Fa-f][0-9A-Fa-f])|\b)(alert|confirm|prompt)\s*"
@@ -478,6 +478,7 @@ class Engine:
 
     def _new_page(self):
         page = self.ctx.new_page()
+        runlog.get().watch_page(page)
         if self._gmark:
             try:
                 page.add_init_script("window.%s=%s;" % (SHORT_VAR, json.dumps(self._gmark)))
@@ -1164,19 +1165,32 @@ class Engine:
         done_sinks = set()
         skipped = 0
         n_exp = 0
+        trace = {"durum": self._obs_status, "akis": len(hits), "yeni_ad": len(extra),
+                 "framework": bool(framework), "akislar": []}
+        self._last_trace = trace
         for h in hits:
             src = h["source"]
+            th = {"kaynak": _src_label(src), "sink": h["sink"],
+                  "kacis": esc.get((h["sink"], src)), "faz": h.get("phase"),
+                  "kesit": (h.get("snippet") or "")[:160]}
+            if len(trace["akislar"]) < 30:
+                trace["akislar"].append(th)
             if rank(h) >= 9:
                 skipped += 1
+                th["sonuc"] = "kacisli-atlandi"
                 continue
             if h["sink"] in done_sinks:
+                th["sonuc"] = "sink-zaten-dogrulandi"
                 continue
             key = (domtaint.sink_class(h["sink"]), src)
             if key in tried:
+                th["sonuc"] = "ayni-sinif-kaynak-denendi"
                 continue
             if n_exp >= max_hits:
                 skipped += 1
+                th["sonuc"] = "sinir-asildi"
                 continue
+            th["sonuc"] = "tetiklenmedi"
             tried.add(key)
             n_exp += 1
             m = new_marker()
@@ -1224,9 +1238,12 @@ class Engine:
                     if notes:
                         lead["note"] = "; ".join(notes)
                     done_sinks.add(h["sink"])
+                    th["sonuc"] = "dogrulandi"
+                    th["faz"] = phase
                     break
             out.append(lead)
         self._taint_skipped = skipped
+        trace["atlanan"] = skipped
         if framework:
             c = self.csti_page(page_url, names)
             if c is not None:
@@ -1393,6 +1410,20 @@ CONFIRM_FIELDS = ("verified", "verified_payload", "payload", "poc_payload", "con
                   "trigger", "how", "severity", "note", "screenshot", "verify_skip")
 
 
+def _log_confirm(f, eng):
+    rl = runlog.get()
+    if not rl.active:
+        return
+    ev = {"m": f.get("method"), "u": f.get("url"), "p": f.get("param"),
+          "ctx": f.get("context"), "sayfa_kodu": getattr(eng, "_status", None)}
+    for x in CONFIRM_FIELDS:
+        if x in f and x not in ("screenshot",):
+            ev[x] = f[x]
+    if f.get("poc"):
+        ev["poc"] = f["poc"]
+    rl.event("dogrulama", **ev)
+
+
 def finding_key(f):
     return "%s %s %s %s" % ((f.get("method") or "GET").upper(), f.get("url", ""),
                             f.get("param", ""), f.get("context", ""))
@@ -1440,8 +1471,11 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                         summary["confirmed"] += 1
                 except KeyboardInterrupt:
                     raise
-                except Exception:
+                except Exception as exc:
                     f["verified"] = False
+                    runlog.get().error("dogrulama", exc, url=f.get("url"),
+                                       param=f.get("param"))
+                _log_confirm(f, eng)
                 if on_confirm:
                     on_confirm(k, {x: f[x] for x in CONFIRM_FIELDS if x in f})
                 if on_progress:
@@ -1454,6 +1488,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                     leads = [dict(x) for x in done_pages[pg["url"]]]
                     summary["resumed"] += 1
                 else:
+                    eng._last_trace = None
                     try:
                         leads = eng.taint_page(pg["url"], pg.get("params") or [],
                                                static_path=bool(pg.get("path_src")),
@@ -1462,8 +1497,12 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                         summary["taint_hits_skipped"] += getattr(eng, "_taint_skipped", 0)
                     except KeyboardInterrupt:
                         raise
-                    except Exception:
+                    except Exception as exc:
                         leads = []
+                        runlog.get().error("dom-izleme", exc, url=pg.get("url"))
+                    runlog.get().event("dom", u=pg["url"], iz=eng._last_trace,
+                                       bulgu=len(leads),
+                                       dogrulanan=sum(1 for x in leads if x.get("verified")))
                     if on_page:
                         on_page(pg["url"], leads)
                 for ld in leads:
@@ -1501,8 +1540,12 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                         summary["dom_confirmed"] += 1
                 except KeyboardInterrupt:
                     raise
-                except Exception:
+                except Exception as exc:
                     d["verified"] = False
+                    runlog.get().error("dom-statik", exc, url=d.get("url"))
+                runlog.get().event("dom-statik", u=d.get("url"), kaynak=d.get("sources"),
+                                   sink=d.get("sinks"), verified=bool(d.get("verified")),
+                                   poc=d.get("poc"), note=d.get("note"))
                 if on_progress:
                     on_progress(d)
     except KeyboardInterrupt:
