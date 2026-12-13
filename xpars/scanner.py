@@ -1181,6 +1181,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
     stats = {"get_targets": 0, "net_fail": 0, "http_error": 0, "waf_blocked": 0,
              "worker_error": 0, "waf_retry": 0, "waf_retry_still": 0}
     blocked_map = {}
+    net_failed = set()
 
     def run_get(u):
         if _STOP.is_set():
@@ -1198,6 +1199,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             if base is None:
                 with lock:
                     stats["net_fail"] += 1
+                    net_failed.add(u)
                 return [], []
             code = getattr(base, "status_code", 0)
             orig_blocked = waf.blocked(base)
@@ -1283,7 +1285,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                     if kind == "GET" and item in blocked_map:
                         state.mark_waf_retry(item, blocked_map[item],
                                              _WAF_T.get(refine.host(item)))
-                    state.mark(job_key(kind, item), finds)
+                    if not (kind == "GET" and item in net_failed):
+                        state.mark(job_key(kind, item), finds)
                 except Exception:
                     pass
             if on_progress is not None:

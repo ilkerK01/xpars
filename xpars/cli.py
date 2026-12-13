@@ -166,6 +166,9 @@ def build_parser():
     p.add_argument("--path-scan", dest="path_scan", action="store_true")
     p.add_argument("--harvest", action="store_true")
     p.add_argument("--rps", type=float, default=0.0)
+    p.add_argument("--max-rps", dest="max_rps", type=float, default=0.0)
+    p.add_argument("--no-adapt", dest="adapt", action="store_false", default=True)
+    p.add_argument("--no-post", dest="post", action="store_false", default=True)
     p.add_argument("--stealth", choices=["low", "medium", "high"], default=None)
     p.add_argument("--spray", dest="spray", action="store_true", default=True)
     p.add_argument("--no-spray", dest="spray", action="store_false")
@@ -459,7 +462,8 @@ def _main(argv=None):
                          rps=args.rps or stealth["rps"],
                          jitter=stealth["jitter"],
                          verbose=args.verbose, logpath=args.logpath,
-                         cookies=s_cookies)
+                         cookies=s_cookies, max_rps=args.max_rps,
+                         adapt=args.adapt)
     mode = "subdomains" if args.subdomains else "strict"
     post_forms = []
     if (args.auto or args.passive) and not args.scope_allow:
@@ -744,6 +748,11 @@ def _main(argv=None):
             targets = list(targets) + newh
         print("[hasat] %d parametreli uc toplandi, %d yeni hedef taramaya eklendi"
               % (len(hinject), len(newh)))
+    if not args.post and (post_forms or json_forms):
+        print("[no-post] %d POST ve %d JSON form taranmayacak"
+              % (len(post_forms), len(json_forms)))
+        post_forms = []
+        json_forms = []
     if not targets and not post_forms and not json_forms and not json_templates \
             and not graphql and not args.header_scan:
         print("test edilecek hedef yok (domain icin --auto, POST icin --data ekle)")

@@ -30,6 +30,7 @@ STRONG_BLOCK = [
     "you have been blocked", "sorry, you have been blocked",
     "attention required! | cloudflare", "access to this page has been denied",
     "your request has been blocked",
+    "web page blocked", "the url you requested has been blocked",
 ]
 
 

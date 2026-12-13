@@ -31,6 +31,9 @@ Ek bayraklar: `--proxy http://127.0.0.1:8080` (Burp'e yönlendir), `--data "q=1&
 `--path-scan` (URL yol segmentlerine enjekte et: /urun/BURAYA),
 `--stored` (kalıcı/second-order XSS: enjekte et, sonra taranan sayfalarda ara),
 `--rps N` (host başına saniyede en çok N istek; nazik tarama),
+`--max-rps N` (bütün hostlara toplamda saniyede en çok N istek; aynı CDN ya da WAF arkasındaki çok hostlu hedefte), engel görülen hostta uyarlamalı yavaşlama varsayılan açık: üst üste 3 engel (403, 406, 429, 503, engel sayfası ya da bağlantı hatası) o hostun istek aralığını iki katına çıkarır (taban en az 0,5 sn), en çok 8 kat; 2 dakika engel görülmezse bir kademe geri hızlanır; olaylar `yavaslama` / `hizlanma` (kapatmak: `--no-adapt`). Tarayıcı aşamasının alt kaynak istekleri bu sınırlara tabi değildir.
+`--no-post` (POST ve JSON formlarını tarama; iletişim/destek formu kayıt ya da e-posta üretmesin diye),
+Ağ hatası alan GET işi `--state` dosyasına bitti diye yazılmaz, `--resume` ile yeniden denenir.
 `--multipart` (POST formlarını multipart/form-data gönder; WAF/parsing atlatma),
 `--json-data '{...}'` (iç içe JSON gövde şablonu; tüm string yaprakları tek tek test edilir),
 `--blind-url URL` + `--blind-listen HOST:PORT` + `--blind-wait SN` (kör XSS OOB),
