@@ -8,7 +8,7 @@ import time
 
 from urllib.parse import urlencode
 
-from . import rcache, refine, runlog
+from . import confirm, memguard, rcache, refine, runlog
 
 _LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
@@ -91,7 +91,7 @@ def _jwrite(path, rec):
 def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                  per_host=8, forms_out=None, on_progress=None, user_agent=None,
                  headers=None, rps=0.0, stall_limit=None, stall_exit=None,
-                 journal=None, cache=True):
+                 journal=None, cache=True, recycle=None, block_media=True):
     if not available():
         return set()
     seeds = [refine.normalize(s) for s in seeds]
@@ -100,7 +100,6 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         return set()
     seed_hosts = {refine.host(s) for s in seeds}
     seed_rdns = {refine.registered_domain(h) for h in seed_hosts}
-    from playwright.sync_api import sync_playwright
     endpoints = set()
     host_count = {}
     visited = set()
@@ -121,15 +120,22 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         h = refine.host(u)
         host_count[h] = host_count.get(h, 0) + 1
     frontier = again + frontier
+    hard = bool(journal and stall_exit)
+    guard = confirm._start_guard(stall_exit if hard else None, "render-acilis")
     try:
-        pw = sync_playwright().start()
-    except Exception:
+        pw = confirm.start_playwright()
+    except Exception as exc:
+        if guard is not None:
+            guard.cancel()
+        runlog.get().error("render-acilis", exc)
+        if hard and not confirm._setup_error(exc):
+            stall_exit("render-acilis-hata")
         return endpoints
     tag = "xpars" + secrets.token_hex(6)
-    wd = {"tick": None, "killed": False, "kill_t": 0.0, "label": None}
+    wd = {"tick": None, "killed": False, "kill_t": 0.0, "label": None, "lost": False,
+          "fail": False}
     stop = threading.Event()
     limit = stall_limit or max(60.0, timeout * 6)
-    hard = bool(journal and stall_exit)
 
     def _watch():
         from .confirm import _kill_tagged
@@ -151,22 +157,17 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
 
     threading.Thread(target=_watch, daemon=True).start()
     try:
-        browser = pw.chromium.launch(headless=True, args=list(_LAUNCH_ARGS) + ["--xpars-tag=" + tag])
-        kw = {"ignore_https_errors": True}
-        if user_agent:
-            kw["user_agent"] = user_agent
-        ctx = browser.new_context(**kw)
-        if headers:
-            try:
-                ctx.set_extra_http_headers(dict(headers))
-            except Exception:
-                pass
         gap = (1.0 / rps) if rps and rps > 0 else 0.0
         last = [0.0]
         rc = rcache.ResCache() if cache else None
 
         def _route(route):
             try:
+                rq = route.request
+                if block_media and rq.resource_type in ("image", "media", "font") \
+                        and not rq.url.startswith("data:"):
+                    route.abort()
+                    return
                 if gap and route.request.is_navigation_request():
                     w = gap - (time.monotonic() - last[0])
                     if w > 0:
@@ -184,19 +185,56 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                 except Exception:
                     pass
 
-        if gap or rc is not None:
-            try:
-                ctx.route("**/*", _route)
-            except Exception:
-                pass
-        if rc is not None:
-            try:
-                rc.attach(ctx)
-            except Exception:
-                pass
-        ctx.set_default_navigation_timeout(int(timeout * 1000))
-        ctx.set_default_timeout(int(timeout * 1000))
+        def _open():
+            browser = pw.chromium.launch(headless=True,
+                                         args=list(_LAUNCH_ARGS) + ["--xpars-tag=" + tag])
+            kw = {"ignore_https_errors": True}
+            if user_agent:
+                kw["user_agent"] = user_agent
+            ctx = browser.new_context(**kw)
+            if headers:
+                try:
+                    ctx.set_extra_http_headers(dict(headers))
+                except Exception:
+                    pass
+            if gap or rc is not None or block_media:
+                try:
+                    ctx.route("**/*", _route)
+                except Exception:
+                    pass
+            if rc is not None:
+                try:
+                    rc.attach(ctx)
+                except Exception:
+                    pass
+            ctx.set_default_navigation_timeout(int(timeout * 1000))
+            ctx.set_default_timeout(int(timeout * 1000))
+            return browser, ctx
+
+        def _close(browser, ctx):
+            for closer in (ctx.close, browser.close):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+        browser, ctx = _open()
+        if guard is not None:
+            guard.cancel()
+        every = confirm.RECYCLE_PAGES if recycle is None else (recycle or 0)
+        served = 0
+        crashes = 0
+        requeued = set()
         while frontier and len(visited) < max_pages and not wd["killed"]:
+            memguard.wait_room("render")
+            if every and served >= every:
+                wd["label"] = "render-yenileme"
+                wd["tick"] = time.monotonic()
+                _close(browser, ctx)
+                browser, ctx = _open()
+                wd["tick"] = None
+                served = 0
+                runlog.get().event("render-yenileme", sayfa=len(visited))
             url = frontier.pop(0)
             if url in visited:
                 continue
@@ -205,32 +243,68 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                 continue
             visited.add(url)
             host_count[h] = host_count.get(h, 0) + 1
+            served += 1
             captured = set()
             wd["label"] = url
             wd["tick"] = time.monotonic()
             _jwrite(journal, {"t": "s", "u": url})
-            page = ctx.new_page()
-            runlog.get().watch_page(page)
-            page.on("request", lambda req, c=captured: c.add((req.resource_type, req.url)))
             links, forms = [], []
+            page = None
+            crash = [False]
             try:
+                page = ctx.new_page()
+                runlog.get().watch_page(page)
+                page.on("crash", lambda *_: crash.__setitem__(0, True))
+                page.on("request", lambda req, c=captured: c.add((req.resource_type, req.url)))
                 page.goto(url, wait_until="domcontentloaded")
                 try:
                     page.wait_for_load_state("networkidle", timeout=int(timeout * 1000))
                 except Exception:
                     pass
+                confirm._ensure(pw)
                 page.wait_for_timeout(400)
                 links = _links(page)
+                confirm._ensure(pw)
                 forms = _forms(page)
-            except Exception:
-                pass
+            except Exception as exc:
+                if confirm._lost_error(exc):
+                    wd["lost"] = True
+                elif confirm._crash_error(exc):
+                    crash[0] = True
             finally:
-                try:
-                    page.close()
-                except Exception:
-                    pass
+                if page is not None and not wd["lost"] and not confirm._driver_gone(pw):
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+            if wd["lost"] or confirm._driver_gone(pw):
+                wd["lost"] = True
+                break
             if wd["killed"]:
                 break
+            if not crash[0]:
+                try:
+                    crash[0] = not browser.is_connected()
+                except Exception:
+                    crash[0] = True
+            if crash[0]:
+                crashes += 1
+                runlog.get().error("render-coktu", RuntimeError("tarayici ya da sekme coktu"),
+                                   sayfa=url)
+                if crashes > 5:
+                    raise RuntimeError("render tarayicisi %d kez coktu" % crashes)
+                wd["label"] = "render-coktu-yeniden"
+                _close(browser, ctx)
+                browser, ctx = _open()
+                wd["tick"] = None
+                served = 0
+                if url not in requeued:
+                    requeued.add(url)
+                    visited.discard(url)
+                    host_count[h] -= 1
+                    frontier.append(url)
+                continue
+            crashes = 0
             wd["tick"] = None
             page_eps, page_posts, page_links = set(), [], []
             for rtype, ru in captured:
@@ -270,24 +344,37 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     on_progress(len(visited), max_pages, h)
                 except Exception:
                     pass
-        if wd["killed"]:
+        if wd["killed"] and not wd["lost"]:
             wd["label"] = "kapatma"
             wd["tick"] = time.monotonic()
-        try:
-            ctx.close()
-        except Exception:
-            pass
-        try:
-            browser.close()
-        except Exception:
-            pass
-    except Exception:
-        pass
+        if not wd["lost"]:
+            _close(browser, ctx)
+    except Exception as exc:
+        if confirm._lost_error(exc):
+            wd["lost"] = True
+        else:
+            wd["fail"] = not confirm._setup_error(exc)
+            runlog.get().error("render-hata", exc, sayfa=wd["label"])
     finally:
-        try:
-            pw.stop()
-        except Exception:
-            pass
-        wd["tick"] = None
-        stop.set()
+        if guard is not None:
+            guard.cancel()
+        if wd["lost"] or confirm._driver_gone(pw):
+            wd["lost"] = True
+            runlog.get().error("render-surucu-koptu", RuntimeError(confirm.DRIVER_LOST),
+                               sayfa=wd["label"])
+            wd["tick"] = None
+            stop.set()
+            if hard:
+                stall_exit("render-surucu-koptu:%s" % wd["label"])
+            confirm._kill_tagged(tag)
+            confirm._kill_pids([p for p in (confirm._driver_pid(pw),) if p])
+        else:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+            wd["tick"] = None
+            stop.set()
+            if hard and wd["fail"]:
+                stall_exit("render-hata:%s" % wd["label"])
     return endpoints

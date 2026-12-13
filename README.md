@@ -107,6 +107,19 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
     kez denenir, render ise o ana kadar bulduklarıyla biter; tarayıcı 30 sn içinde
     toparlanmazsa süreç 75 ile çıkar. Takılma anının yığın dökümü koşu klasöründe `takilma-yigini.txt`.
     Sarmalayıcıda 75 kodunu `--resume` ile yeniden başlatmak yeterlidir.
+    Playwright sürücüsü koparsa (örneğin bellek tükenince) o anki sayfa bitti sayılmaz;
+    `--state` ile süreç 75 ile çıkar (render dahil), devamda sayfa takılan iş gibi bir kez
+    daha denenir. `--state` yoksa doğrulama durur, o ana kadarki sonuçlar raporlanır ve özet
+    `aborted` alanında yazılır. Tarayıcı ya da sekme çökerse sayfa bitti sayılmaz, tarayıcı
+    yeniden açılır ve sayfa sonda bir kez daha denenir; render çöken sayfayı kuyruğa geri
+    koyar. Tarayıcı açılışı `240` sn içinde bitmezse ya da hata verirse `--state` ile süreç
+    75 ile çıkar; tarayıcı kurulu değilse (`playwright install` gerekir) çıkış kodu 4'tür.
+    Doğrulama başka bir sebeple yarıda durursa (`aborted`) `--state` ile çıkış kodu 75'tir.
+  - Bellek: tarayıcı `--browser-recycle` sayfada bir (vars. 100) kapatılıp yeniden açılır,
+    script ve stil önbelleği yenilemede korunur. Sistem belleği `--mem-limit` yüzdesini
+    (vars. 90; Windows'ta commit, Linux'ta RAM ile takas) geçince yeni sayfa açılmaz,
+    yüzde 85'in altına inene kadar beklenir; bekleme koşu kaydına `bellek-dolu` olarak
+    düşer. Render da doğrulama gibi resim, video ve font isteklerini indirmez.
     DOM izleme yalnız HTML yanıtlı sayfalara yapılır.
   - **Çalışma anı DOM izleme**: her sayfa, kaynaklara (query adları, `#/` rota parametreleri,
     hash ve hash içi `ad=değer` çiftleri, `window.name`, `postMessage`) ayrı kanarya konarak

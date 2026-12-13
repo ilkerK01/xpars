@@ -8,7 +8,7 @@ import time
 from urllib.parse import parse_qsl, urlsplit
 
 from . import (blind, burp, confirm, crawl, dirscan, discover as discover_mod, domtaint,
-               http, params as paramlib, passive, payloads, refine, render, report,
+               http, memguard, params as paramlib, passive, payloads, refine, render, report,
                runlog, scanner, scope, session as session_mod, state as state_mod, stored,
                waf)
 
@@ -231,6 +231,14 @@ def build_parser():
     p.add_argument("--stall-limit", dest="stall_limit", type=float, default=None,
                    help="tarayicida bir sayfa bu kadar sn ilerlemezse takildi sayilir "
                         "(vars. 60); --state ile surec 75 koduyla cikar, --resume atlayarak surer")
+    p.add_argument("--browser-recycle", dest="browser_recycle", type=int,
+                   default=confirm.RECYCLE_PAGES,
+                   help="tarayici bellegi sismesin diye bu kadar sayfada bir kapatilip yeniden "
+                        "acilir (0: kapali)")
+    p.add_argument("--mem-limit", dest="mem_limit", type=float, default=memguard.LIMIT * 100,
+                   help="sistem bellegi bu yuzdeyi gecince tarayici yeni sayfa acmaz, bellek "
+                        "yuzde %d altina inene kadar bekler (vars. %d, 0: kapali)"
+                        % (memguard.RESUME * 100, memguard.LIMIT * 100))
     p.add_argument("--no-confirm", dest="no_confirm", action="store_true")
     p.add_argument("--get-burp", dest="get_burp")
     p.add_argument("--post-burp", dest="post_burp")
@@ -394,6 +402,7 @@ def _main(argv=None):
     _INTERRUPTED = False
     _safe_stdout()
     args = build_parser().parse_args(argv)
+    memguard.LIMIT = max(0.0, min(args.mem_limit, 100.0)) / 100.0
     if args.clear:
         print("\033[2J\033[H", end="")
     banner()
@@ -558,7 +567,8 @@ def _main(argv=None):
                                                  rps=args.rps or stealth["rps"],
                                                  stall_limit=args.stall_limit,
                                                  stall_exit=_stall_exit_fn(None),
-                                                 journal=render_journal)
+                                                 journal=render_journal,
+                                                 recycle=args.browser_recycle)
                 collected += list(rendpoints)
                 print("[render] %d JS-render uc" % len(rendpoints))
             except Exception as exc:
@@ -903,6 +913,8 @@ def _main(argv=None):
                           waf_retry_wait=(None if args.waf_retry_wait < 0
                                           else args.waf_retry_wait))
     interrupted = result.get("interrupted")
+    aborted = False
+    confirm_broken = False
     if interrupted:
         _INTERRUPTED = True
     cov = result.get("coverage") or {}
@@ -1041,10 +1053,15 @@ def _main(argv=None):
                                stalled=(st.stalled if st is not None else None),
                                retry=(st.retry if st is not None else None),
                                on_retry_start=(st.mark_retry_start if st is not None
-                                               else None))
+                                               else None),
+                               recycle=args.browser_recycle)
         except Exception as exc:
-            sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
-                             % type(exc).__name__)
+            confirm_broken = st is not None
+            sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s: %s\n"
+                             % (type(exc).__name__, str(exc).splitlines()[0] if str(exc) else ""))
+            if confirm_broken:
+                sys.stderr.write("[uyari] --state ile calisiyor: dogrulanmayan sayfalar "
+                                 "isaretlenmedi, sorun giderilince --resume ile surer\n")
             csum = {"supported": False, "confirmed": 0,
                     "candidates": len(result["findings"]),
                     "dom_confirmed": 0, "dom_candidates": len(result["dom"])}
@@ -1061,6 +1078,9 @@ def _main(argv=None):
             if csum.get("taint_hits_skipped"):
                 print("[dogrulama] %d kaynak-sink akisi kacislandigi ya da sinir "
                       "yuzunden denenmedi" % csum["taint_hits_skipped"])
+            if csum.get("browser_recycles"):
+                print("[dogrulama] tarayici bellek icin %d kez kapatilip yeniden acildi (%d sayfada bir)"
+                      % (csum["browser_recycles"], args.browser_recycle))
             if csum.get("retried"):
                 print("[dogrulama] takilan %d is sonda yeniden denendi, %d tamamlandi"
                       % (csum["retried"], csum.get("retry_ok", 0)))
@@ -1070,6 +1090,11 @@ def _main(argv=None):
             if csum.get("interrupted"):
                 interrupted = True
                 print("[dogrulama] kesildi: o ana kadarki sonuclar yaziliyor")
+            if csum.get("aborted"):
+                interrupted = True
+                aborted = True
+                print("[dogrulama] DURDU (%s): bitmeyen sayfalar isaretlenmedi, --resume "
+                      "ile yeniden taranir" % csum["aborted"])
         if args.confirmed_only:
             if csum.get("supported"):
                 result["findings"] = [f for f in result["findings"] if f.get("verified")]
@@ -1124,6 +1149,10 @@ def _main(argv=None):
             print("[html] %s" % args.html_output)
         except Exception as exc:
             sys.stderr.write("[uyari] html yazilamadi: %s\n" % type(exc).__name__)
+    if aborted and args.state_path:
+        return STALL_EXIT_CODE
+    if confirm_broken:
+        return 4
     if args.fail_on_finding and result["findings"]:
         return 3
     return 0

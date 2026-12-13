@@ -9,7 +9,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import domtaint, params, rcache, runlog
+from . import domtaint, memguard, params, rcache, runlog
 
 _MARK_CALL_RE = re.compile(
     r"(?:(?<=%[0-9A-Fa-f][0-9A-Fa-f])|\b)(alert|confirm|prompt)\s*"
@@ -405,7 +405,10 @@ class Engine:
                  rps=0.0, block_media=True, stall_limit=None, stall_exit=None,
                  stall_hard=False, cache=True):
         self.dom_wait = dom_wait
-        self._rcache = rcache.ResCache() if cache else None
+        if isinstance(cache, rcache.ResCache):
+            self._rcache = cache
+        else:
+            self._rcache = rcache.ResCache() if cache else None
         self.stall_limit = stall_limit or max(60.0, timeout * 6)
         self.stall_exit = stall_exit
         self.stall_hard = stall_hard
@@ -414,6 +417,7 @@ class Engine:
         self._tag = "xpars" + secrets.token_hex(6)
         self._tick = None
         self._killed = False
+        self._lost = False
         self._stop = threading.Event()
         self.user_agent = user_agent
         self.min_gap = (1.0 / rps) if rps and rps > 0 else 0.0
@@ -431,10 +435,10 @@ class Engine:
         self._pw = None
         self.browser = None
         self.ctx = None
+        self._crashed = False
 
     def __enter__(self):
-        from playwright.sync_api import sync_playwright
-        self._pw = sync_playwright().start()
+        self._pw = start_playwright()
         self.browser = self._pw.chromium.launch(
             headless=self.headless,
             args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
@@ -501,14 +505,28 @@ class Engine:
 
     def begin(self, label=None):
         self._label = label
+        self._crashed = False
         self._tick = time.monotonic()
+
+    def crashed(self, err=None):
+        if self._killed:
+            return False
+        if self._crashed or _crash_error(err):
+            return True
+        try:
+            return not self.browser.is_connected()
+        except Exception:
+            return True
 
     def end(self):
         self._tick = None
 
+    def lost(self):
+        return self._lost or _driver_gone(self._pw)
+
     def alive(self):
         try:
-            return not self._killed and self.browser.is_connected()
+            return not self._killed and not self.lost() and self.browser.is_connected()
         except Exception:
             return False
 
@@ -538,12 +556,19 @@ class Engine:
             self._tick = time.monotonic()
         page = self.ctx.new_page()
         runlog.get().watch_page(page)
+        try:
+            page.on("crash", self._on_crash)
+        except Exception:
+            pass
         if self._gmark:
             try:
                 page.add_init_script("window.%s=%s;" % (SHORT_VAR, json.dumps(self._gmark)))
             except Exception:
                 pass
         return page
+
+    def _on_crash(self, *_):
+        self._crashed = True
 
     def _extend_wait(self, page, var, cap):
         try:
@@ -558,6 +583,12 @@ class Engine:
         return extra
 
     def __exit__(self, *exc):
+        if self.lost():
+            self._lost = True
+            _kill_tagged(self._tag)
+            _kill_pids([p for p in (_driver_pid(self._pw),) if p])
+            self._stop.set()
+            return
         for closer in (lambda: self.ctx.close(), lambda: self.browser.close(),
                        lambda: self._pw.stop()):
             try:
@@ -1549,29 +1580,162 @@ def _kill_pids(pids):
             pass
 
 
+START_LIMIT = 240.0
+RECYCLE_PAGES = 100
+DRIVER_LOST = "tarayici surucusu koptu"
+
+
+class DriverLost(RuntimeError):
+    pass
+
+
+def _lost_error(exc):
+    if isinstance(exc, DriverLost):
+        return True
+    m = str(exc or "").lower()
+    return "connection closed" in m or "inside the asyncio loop" in m
+
+
+def start_playwright():
+    from playwright.sync_api import sync_playwright
+    cm = sync_playwright()
+    pw = cm.start()
+    try:
+        pw._xpars_cm = cm
+    except Exception:
+        pass
+    return pw
+
+
+def _transport(pw):
+    for get in (lambda: pw._impl_obj._connection._transport,
+                lambda: pw._xpars_cm._client._transport):
+        try:
+            tr = get()
+        except Exception:
+            continue
+        if tr is not None:
+            return tr
+    return None
+
+
+def _driver_gone(pw):
+    try:
+        if pw._impl_obj._connection._closed_error is not None:
+            return True
+    except Exception:
+        pass
+    tr = _transport(pw)
+    if tr is None:
+        return False
+    try:
+        if tr.on_error_future.done():
+            return True
+    except Exception:
+        pass
+    try:
+        return tr._proc.returncode is not None
+    except Exception:
+        return False
+
+
+class SetupError(Exception):
+    pass
+
+
+def _setup_error(exc):
+    if isinstance(exc, (ImportError, SetupError)):
+        return True
+    m = str(exc).lower()
+    return "executable doesn't exist" in m or "playwright install" in m
+
+
+def _crash_error(exc):
+    if exc is None:
+        return False
+    m = str(exc).lower()
+    return "crash" in m or "has been closed" in m
+
+
+def _ensure(pw):
+    if _driver_gone(pw):
+        raise DriverLost(DRIVER_LOST)
+
+
+def _driver_pid(pw):
+    tr = _transport(pw)
+    try:
+        return tr._proc.pid if tr is not None else None
+    except Exception:
+        return None
+
+
+def _start_guard(stall_exit, label):
+    if not stall_exit:
+        return None
+    tm = threading.Timer(START_LIMIT, stall_exit, (label,))
+    tm.daemon = True
+    tm.start()
+    return tm
+
+
 class _EngineBox:
-    def __init__(self, kw, max_restarts=25):
-        self.kw = kw
+    def __init__(self, kw, max_restarts=25, recycle=RECYCLE_PAGES):
+        self.kw = dict(kw)
+        if self.kw.get("cache", True) is True:
+            self.kw["cache"] = rcache.ResCache()
         self.eng = None
         self.restarts = 0
         self.max_restarts = max_restarts
+        self.recycle = recycle or 0
+        self.used = 0
+        self.recycled = 0
+        self.mem_wait = 0.0
 
     def get(self):
+        self.mem_wait += memguard.wait_room("dogrulama")
+        if self.eng is not None and self.recycle and self.used >= self.recycle \
+                and self.eng.alive():
+            self.close("tarayici-yenileme")
+            self.recycled += 1
         if self.eng is not None and not self.eng.alive():
+            lost = self.eng.lost()
             self.close()
+            if lost:
+                se = self.kw.get("stall_exit")
+                if se and self.kw.get("stall_hard"):
+                    se("surucu-koptu")
+                raise RuntimeError(DRIVER_LOST)
             self.restarts += 1
             if self.restarts > self.max_restarts:
                 raise RuntimeError("tarayici %d kez yeniden baslatildi" % self.restarts)
         if self.eng is None:
-            self.eng = Engine(**self.kw).__enter__()
+            tm = _start_guard(self.kw.get("stall_exit"), "tarayici-acilis")
+            e = Engine(**self.kw)
+            try:
+                self.eng = e.__enter__()
+            except Exception as exc:
+                try:
+                    e.__exit__(None, None, None)
+                except Exception:
+                    pass
+                _kill_tagged(e._tag)
+                runlog.get().error("tarayici-acilis", exc)
+                if _setup_error(exc):
+                    raise SetupError("tarayici kurulu degil: %s" % str(exc).splitlines()[0])
+                raise RuntimeError("tarayici acilamadi: %s" % str(exc).splitlines()[0])
+            finally:
+                if tm is not None:
+                    tm.cancel()
+            self.used = 0
+        self.used += 1
         return self.eng
 
-    def close(self):
+    def close(self, label="tarayici-kapatma"):
         if self.eng is not None:
             eng = self.eng
             self.eng = None
-            if eng._killed:
-                eng.begin("tarayici-kapatma")
+            eng.begin(label)
             try:
                 eng.__exit__(None, None, None)
             except Exception:
@@ -1622,7 +1786,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         extra_headers=None, rps=0.0, done_confirm=None, on_confirm=None,
         done_pages=None, on_page=None, stall_limit=None, stall_exit=None,
         on_confirm_start=None, on_page_start=None, stall_hard=False,
-        stalled=None, retry=None, on_retry_start=None) -> dict:
+        stalled=None, retry=None, on_retry_start=None,
+        recycle=RECYCLE_PAGES) -> dict:
     dom = dom if dom is not None else []
     done_confirm = done_confirm or {}
     done_pages = done_pages or {}
@@ -1650,9 +1815,27 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                           storage_state=storage_state, auth_headers=auth_headers,
                           dom_wait=dom_wait, user_agent=user_agent,
                           extra_headers=extra_headers, rps=rps, stall_limit=stall_limit,
-                          stall_exit=stall_exit, stall_hard=stall_hard))
+                          stall_exit=stall_exit, stall_hard=stall_hard), recycle=recycle)
     tainted = set()
     again = []
+
+    def check_crash(eng, err, label):
+        if not eng.crashed(err):
+            return False
+        summary["browser_crashes"] = summary.get("browser_crashes", 0) + 1
+        runlog.get().error("tarayici-coktu", err or RuntimeError("tarayici ya da sekme coktu"),
+                           sayfa=label)
+        return True
+
+    def check_lost(eng, err, label):
+        if not (eng.lost() or _lost_error(err)):
+            return
+        eng._lost = True
+        summary["driver_lost"] = summary.get("driver_lost", 0) + 1
+        runlog.get().error("surucu-koptu", err or RuntimeError(DRIVER_LOST), sayfa=label)
+        if eng.stall_exit and eng.stall_hard:
+            eng.stall_exit("surucu-koptu:%s" % label)
+        raise RuntimeError(DRIVER_LOST)
 
     def confirm_one(f, k, start):
         eng = box.get()
@@ -1660,25 +1843,32 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             start(k)
         f.pop("verify_skip", None)
         eng.begin(f.get("url"))
+        err = None
         try:
             if eng.confirm_finding(f):
                 summary["confirmed"] += 1
         except KeyboardInterrupt:
             raise
         except Exception as exc:
+            err = exc
             f["verified"] = False
             runlog.get().error("dogrulama", exc, url=f.get("url"),
                                param=f.get("param"))
         finally:
             eng.end()
+        check_lost(eng, err, f.get("url"))
+        bad = check_crash(eng, err, f.get("url")) or eng._killed
         if eng._killed:
             f["verify_skip"] = "tarayici takildi, sayfa atlandi"
+        elif bad:
+            f["verified"] = False
+            f["verify_skip"] = "tarayici coktu, sayfa yeniden denenecek"
         _log_confirm(f, eng)
         if on_confirm:
             on_confirm(k, {x: f[x] for x in CONFIRM_FIELDS if x in f})
         if on_progress:
             on_progress(f)
-        return eng._killed
+        return bad
 
     def taint_one(pg, start):
         eng = box.get()
@@ -1686,6 +1876,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         if start:
             start(pg["url"])
         eng.begin(pg["url"])
+        err = None
         try:
             leads = eng.taint_page(pg["url"], pg.get("params") or [],
                                    static_path=bool(pg.get("path_src")),
@@ -1695,19 +1886,23 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         except KeyboardInterrupt:
             raise
         except Exception as exc:
+            err = exc
             leads = []
             runlog.get().error("dom-izleme", exc, url=pg.get("url"))
         finally:
             eng.end()
+        check_lost(eng, err, pg["url"])
+        crashed = check_crash(eng, err, pg["url"])
         if eng._killed:
             summary["taint_pages_stalled"] = summary.get("taint_pages_stalled", 0) + 1
         runlog.get().event("dom", u=pg["url"], iz=eng._last_trace,
-                           takildi=bool(eng._killed),
+                           takildi=bool(eng._killed), coktu=crashed,
                            bulgu=len(leads),
                            dogrulanan=sum(1 for x in leads if x.get("verified")))
-        if on_page and not eng._killed:
+        bad = eng._killed or crashed
+        if on_page and not bad:
             on_page(pg["url"], leads)
-        return leads, eng._killed
+        return leads, bad
 
     def add_leads(leads):
         for ld in leads:
@@ -1727,18 +1922,25 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             start(k)
         d.pop("verify_skip", None)
         eng.begin(d.get("url"))
+        err = None
         try:
             if eng.confirm_dom(d):
                 summary["dom_confirmed"] += 1
         except KeyboardInterrupt:
             raise
         except Exception as exc:
+            err = exc
             d["verified"] = False
             runlog.get().error("dom-statik", exc, url=d.get("url"))
         finally:
             eng.end()
+        check_lost(eng, err, d.get("url"))
+        bad = check_crash(eng, err, d.get("url")) or eng._killed
         if eng._killed:
             d["verify_skip"] = "tarayici takildi, sayfa atlandi"
+        elif bad:
+            d["verified"] = False
+            d["verify_skip"] = "tarayici coktu, sayfa yeniden denenecek"
         runlog.get().event("dom-statik", u=d.get("url"), kaynak=d.get("sources"),
                            sink=d.get("sinks"), verified=bool(d.get("verified")),
                            poc=d.get("poc"), note=d.get("note"))
@@ -1746,7 +1948,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             on_confirm(k, {x: d[x] for x in STATIC_FIELDS if x in d})
         if on_progress:
             on_progress(d)
-        return eng._killed
+        return bad
 
     try:
         for f in f_targets:
@@ -1841,5 +2043,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
     finally:
         box.close()
         summary["browser_restarts"] = box.restarts
+        summary["browser_recycles"] = box.recycled
+        if box.mem_wait:
+            summary["memory_wait_s"] = round(box.mem_wait, 1)
     dom[:] = [d for d in dom if not d.get("superseded")]
     return summary
