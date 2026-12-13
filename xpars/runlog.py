@@ -356,6 +356,9 @@ class RunLog:
     def watch_page(self, page):
         def on_resp(r):
             try:
+                if getattr(r.request, "_xpars_cache", False):
+                    self.n_cached = getattr(self, "n_cached", 0) + 1
+                    return
                 if r.url.startswith("http"):
                     self.request("B-" + r.request.method, r.url, r.status)
             except Exception:

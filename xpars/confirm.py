@@ -9,7 +9,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import domtaint, params, runlog
+from . import domtaint, params, rcache, runlog
 
 _MARK_CALL_RE = re.compile(
     r"(?:(?<=%[0-9A-Fa-f][0-9A-Fa-f])|\b)(alert|confirm|prompt)\s*"
@@ -403,8 +403,9 @@ class Engine:
     def __init__(self, timeout=8.0, headless=True, capture=False, storage_state=None,
                  auth_headers=None, dom_wait=2000, user_agent=None, extra_headers=None,
                  rps=0.0, block_media=True, stall_limit=None, stall_exit=None,
-                 stall_hard=False):
+                 stall_hard=False, cache=True):
         self.dom_wait = dom_wait
+        self._rcache = rcache.ResCache() if cache else None
         self.stall_limit = stall_limit or max(60.0, timeout * 6)
         self.stall_exit = stall_exit
         self.stall_hard = stall_hard
@@ -449,9 +450,14 @@ class Engine:
         if self.storage_state is not None:
             kw["storage_state"] = self.storage_state
         self.ctx = self.browser.new_context(**kw)
-        if self.block_media or self.min_gap:
+        if self.block_media or self.min_gap or self._rcache is not None:
             try:
                 self.ctx.route("**/*", self._media_route)
+            except Exception:
+                pass
+        if self._rcache is not None:
+            try:
+                self._rcache.attach(self.ctx)
             except Exception:
                 pass
         self.ctx.set_default_navigation_timeout(int(self.timeout * 1000))
@@ -473,6 +479,8 @@ class Engine:
                 return
             if self.min_gap and rq.url.startswith("http") and rq.is_navigation_request():
                 self._pace()
+            if self._rcache is not None and self._rcache.serve(route):
+                return
         except Exception:
             pass
         try:
@@ -1614,10 +1622,14 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         extra_headers=None, rps=0.0, done_confirm=None, on_confirm=None,
         done_pages=None, on_page=None, stall_limit=None, stall_exit=None,
         on_confirm_start=None, on_page_start=None, stall_hard=False,
-        stalled=None) -> dict:
+        stalled=None, retry=None, on_retry_start=None) -> dict:
     dom = dom if dom is not None else []
     done_confirm = done_confirm or {}
     done_pages = done_pages or {}
+    stalled = list(stalled or [])
+    retry = set(retry or [])
+    hung = {_key_url(k) for k in stalled}
+    dead = {_key_url(k) for k in stalled if k not in retry}
     f_targets = [f for f in findings if (f.get("method") or "GET").upper() in VERIFY_METHODS]
     taint_pages = _pick_pages(pages, taint_per_host)
     n_pages = len(_pick_pages(pages, 0))
@@ -1627,7 +1639,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         "dom_confirmed": 0, "dom_candidates": 0,
         "taint_pages": len(taint_pages), "taint_hits": 0,
         "taint_pages_skipped": max(0, n_pages - len(taint_pages)),
-        "taint_hits_skipped": 0, "resumed": 0,
+        "taint_hits_skipped": 0, "resumed": 0, "retried": 0, "retry_ok": 0,
     }
     if not summary["supported"]:
         return summary
@@ -1639,6 +1651,103 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                           dom_wait=dom_wait, user_agent=user_agent,
                           extra_headers=extra_headers, rps=rps, stall_limit=stall_limit,
                           stall_exit=stall_exit, stall_hard=stall_hard))
+    tainted = set()
+    again = []
+
+    def confirm_one(f, k, start):
+        eng = box.get()
+        if start:
+            start(k)
+        f.pop("verify_skip", None)
+        eng.begin(f.get("url"))
+        try:
+            if eng.confirm_finding(f):
+                summary["confirmed"] += 1
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            f["verified"] = False
+            runlog.get().error("dogrulama", exc, url=f.get("url"),
+                               param=f.get("param"))
+        finally:
+            eng.end()
+        if eng._killed:
+            f["verify_skip"] = "tarayici takildi, sayfa atlandi"
+        _log_confirm(f, eng)
+        if on_confirm:
+            on_confirm(k, {x: f[x] for x in CONFIRM_FIELDS if x in f})
+        if on_progress:
+            on_progress(f)
+        return eng._killed
+
+    def taint_one(pg, start):
+        eng = box.get()
+        eng._last_trace = None
+        if start:
+            start(pg["url"])
+        eng.begin(pg["url"])
+        try:
+            leads = eng.taint_page(pg["url"], pg.get("params") or [],
+                                   static_path=bool(pg.get("path_src")),
+                                   static_ref=bool(pg.get("ref_src")),
+                                   origin_hints=pg.get("origin_hints") or [])
+            summary["taint_hits_skipped"] += getattr(eng, "_taint_skipped", 0)
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            leads = []
+            runlog.get().error("dom-izleme", exc, url=pg.get("url"))
+        finally:
+            eng.end()
+        if eng._killed:
+            summary["taint_pages_stalled"] = summary.get("taint_pages_stalled", 0) + 1
+        runlog.get().event("dom", u=pg["url"], iz=eng._last_trace,
+                           takildi=bool(eng._killed),
+                           bulgu=len(leads),
+                           dogrulanan=sum(1 for x in leads if x.get("verified")))
+        if on_page and not eng._killed:
+            on_page(pg["url"], leads)
+        return leads, eng._killed
+
+    def add_leads(leads):
+        for ld in leads:
+            summary["taint_hits"] += 1
+            if ld.get("verified"):
+                summary["dom_confirmed"] += 1
+                lp = urlsplit(ld["url"])
+                tainted.add((lp.hostname, lp.path))
+            dom.append(ld)
+        if on_progress:
+            for ld in leads:
+                on_progress(ld)
+
+    def static_one(d, k, start):
+        eng = box.get()
+        if start:
+            start(k)
+        d.pop("verify_skip", None)
+        eng.begin(d.get("url"))
+        try:
+            if eng.confirm_dom(d):
+                summary["dom_confirmed"] += 1
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            d["verified"] = False
+            runlog.get().error("dom-statik", exc, url=d.get("url"))
+        finally:
+            eng.end()
+        if eng._killed:
+            d["verify_skip"] = "tarayici takildi, sayfa atlandi"
+        runlog.get().event("dom-statik", u=d.get("url"), kaynak=d.get("sources"),
+                           sink=d.get("sinks"), verified=bool(d.get("verified")),
+                           poc=d.get("poc"), note=d.get("note"))
+        if on_confirm:
+            on_confirm(k, {x: d[x] for x in STATIC_FIELDS if x in d})
+        if on_progress:
+            on_progress(d)
+        return eng._killed
+
     try:
         for f in f_targets:
             k = finding_key(f)
@@ -1647,73 +1756,26 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                 summary["resumed"] += 1
                 if f.get("verified"):
                     summary["confirmed"] += 1
+                if k in retry:
+                    again.append(("f", f, k))
                 continue
-            eng = box.get()
-            if on_confirm_start:
-                on_confirm_start(k)
-            eng.begin(f.get("url"))
-            try:
-                if eng.confirm_finding(f):
-                    summary["confirmed"] += 1
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:
-                f["verified"] = False
-                runlog.get().error("dogrulama", exc, url=f.get("url"),
-                                   param=f.get("param"))
-            finally:
-                eng.end()
-            if eng._killed:
-                f["verify_skip"] = "tarayici takildi, sayfa atlandi"
-            _log_confirm(f, eng)
-            if on_confirm:
-                on_confirm(k, {x: f[x] for x in CONFIRM_FIELDS if x in f})
-            if on_progress:
-                on_progress(f)
-        tainted = set()
+            if confirm_one(f, k, on_confirm_start):
+                again.append(("f", f, k))
         observed = {(urlsplit(pg["url"]).hostname, urlsplit(pg["url"]).path)
                     for pg in taint_pages}
         for pg in taint_pages:
-            if pg["url"] in done_pages:
-                leads = [dict(x) for x in done_pages[pg["url"]]]
+            u = pg["url"]
+            if u in done_pages:
+                leads = [dict(x) for x in done_pages[u]]
                 summary["resumed"] += 1
+                if u in retry:
+                    again.append(("t", pg, u))
             else:
-                eng = box.get()
-                eng._last_trace = None
-                if on_page_start:
-                    on_page_start(pg["url"])
-                eng.begin(pg["url"])
-                try:
-                    leads = eng.taint_page(pg["url"], pg.get("params") or [],
-                                           static_path=bool(pg.get("path_src")),
-                                           static_ref=bool(pg.get("ref_src")),
-                                           origin_hints=pg.get("origin_hints") or [])
-                    summary["taint_hits_skipped"] += getattr(eng, "_taint_skipped", 0)
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:
-                    leads = []
-                    runlog.get().error("dom-izleme", exc, url=pg.get("url"))
-                finally:
-                    eng.end()
-                if eng._killed:
-                    summary["taint_pages_stalled"] = summary.get("taint_pages_stalled", 0) + 1
-                runlog.get().event("dom", u=pg["url"], iz=eng._last_trace,
-                                   takildi=bool(eng._killed),
-                                   bulgu=len(leads),
-                                   dogrulanan=sum(1 for x in leads if x.get("verified")))
-                if on_page:
-                    on_page(pg["url"], leads)
-            for ld in leads:
-                summary["taint_hits"] += 1
-                if ld.get("verified"):
-                    summary["dom_confirmed"] += 1
-                    lp = urlsplit(ld["url"])
-                    tainted.add((lp.hostname, lp.path))
-                dom.append(ld)
-            if on_progress:
-                for ld in leads:
-                    on_progress(ld)
+                leads, killed = taint_one(pg, on_page_start)
+                if killed:
+                    hung.add(u.split("#")[0])
+                    again.append(("t", pg, u))
+            add_leads(leads)
         brute = []
         for d in static_new:
             dp = urlsplit(d.get("url") or "")
@@ -1733,44 +1795,44 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             brute.append(d)
         brute = brute[:dom_brute_cap] if dom_brute_cap else brute
         summary["dom_candidates"] = len(brute) + summary["taint_hits"]
-        hung = {_key_url(k) for k in stalled or []}
         for d in brute:
             k = static_key(d)
+            u = (d.get("url") or "").split("#")[0]
             if k in done_confirm:
                 d.update(done_confirm[k])
                 summary["resumed"] += 1
                 if d.get("verified"):
                     summary["dom_confirmed"] += 1
+                if k in retry:
+                    again.append(("s", d, k))
                 continue
-            if (d.get("url") or "").split("#")[0] in hung:
+            if u in hung:
                 d["verified"] = False
                 d["verify_skip"] = "bu sayfada tarayici takildi, atlandi"
                 runlog.get().event("takildi-atlandi", u=d.get("url"), yer="dom-statik")
+                again.append(("s", d, k))
                 continue
-            eng = box.get()
-            if on_confirm_start:
-                on_confirm_start(k)
-            eng.begin(d.get("url"))
-            try:
-                if eng.confirm_dom(d):
-                    summary["dom_confirmed"] += 1
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:
-                d["verified"] = False
-                runlog.get().error("dom-statik", exc, url=d.get("url"))
-            finally:
-                eng.end()
-            if eng._killed:
-                d["verify_skip"] = "tarayici takildi, sayfa atlandi"
-                hung.add((d.get("url") or "").split("#")[0])
-            runlog.get().event("dom-statik", u=d.get("url"), kaynak=d.get("sources"),
-                               sink=d.get("sinks"), verified=bool(d.get("verified")),
-                               poc=d.get("poc"), note=d.get("note"))
-            if on_confirm:
-                on_confirm(k, {x: d[x] for x in STATIC_FIELDS if x in d})
-            if on_progress:
-                on_progress(d)
+            if static_one(d, k, on_confirm_start):
+                hung.add(u)
+                again.append(("s", d, k))
+        for kind, obj, k in again:
+            u = _key_url(k)
+            if u in dead:
+                continue
+            summary["retried"] += 1
+            runlog.get().event("yeniden-deneme", u=u, tur=kind)
+            if kind == "f":
+                killed = confirm_one(obj, k, on_retry_start)
+            elif kind == "t":
+                leads, killed = taint_one(obj, on_retry_start)
+                if not killed:
+                    add_leads(leads)
+            else:
+                killed = static_one(obj, k, on_retry_start)
+            if killed:
+                dead.add(u)
+            else:
+                summary["retry_ok"] += 1
     except KeyboardInterrupt:
         summary["interrupted"] = True
     except RuntimeError as exc:

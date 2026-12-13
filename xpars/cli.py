@@ -224,6 +224,10 @@ def build_parser():
     p.add_argument("--confirmed-only", dest="confirmed_only", action="store_true",
                    help="sadece tarayicida dogrulanan bulgulari raporla")
     p.add_argument("--confirm-timeout", dest="confirm_timeout", type=float, default=8.0)
+    p.add_argument("--waf-retry-wait", dest="waf_retry_wait", type=float,
+                   default=scanner.WAF_RETRY_WAIT,
+                   help="taban istekte WAF engeline takilan parametreler tarama sonunda bu kadar "
+                        "sn bekledikten sonra bir kez yeniden denenir (negatif: kapali)")
     p.add_argument("--stall-limit", dest="stall_limit", type=float, default=None,
                    help="tarayicida bir sayfa bu kadar sn ilerlemezse takildi sayilir "
                         "(vars. 60); --state ile surec 75 koduyla cikar, --resume atlayarak surer")
@@ -310,15 +314,9 @@ def _safe_stdout():
 STALL_EXIT_CODE = 75
 
 
-def _stall_exit_fn(st, marker=None):
+def _stall_exit_fn(st):
     def fn(label):
         kids = confirm._child_pids()
-        if marker:
-            try:
-                with open(marker, "w", encoding="utf-8") as fh:
-                    fh.write(str(label))
-            except Exception:
-                pass
         try:
             import faulthandler
             d = getattr(runlog.get(), "path", None)
@@ -331,7 +329,8 @@ def _stall_exit_fn(st, marker=None):
             pass
         try:
             sys.stderr.write("\n[dogrulama] tarayici takildi (%s); surec %d koduyla cikiyor, "
-                             "--resume ile ayni komut takilan sayfayi atlayarak surer\n"
+                             "--resume ile ayni komut kaldigi yerden surer (takilan is sonda bir kez "
+                             "yeniden denenir)\n"
                              % (label, STALL_EXIT_CODE))
             sys.stderr.flush()
             sys.stdout.flush()
@@ -463,7 +462,15 @@ def _main(argv=None):
     all_endpoints = list(permitted)
     hash_routes = []
     disc_cache = (args.state_path + ".kesif.json") if args.state_path else None
-    render_mark = (args.state_path + ".render-takildi") if args.state_path else None
+    render_journal = (args.state_path + ".render.jsonl") if args.state_path else None
+    crawl_cache = (args.state_path + ".kesif-crawl.json") if args.state_path else None
+    if not args.resume:
+        for pth in (render_journal, crawl_cache):
+            if pth and os.path.exists(pth):
+                try:
+                    os.remove(pth)
+                except OSError:
+                    pass
     cached = None
     if disc_cache and args.resume and os.path.exists(disc_cache) and \
             (args.auto or args.crawl is not None or args.passive):
@@ -483,7 +490,22 @@ def _main(argv=None):
               % (len(full), len(targets), len(post_forms)))
     elif args.auto or args.crawl is not None or args.passive:
         collected = []
-        if args.passive:
+        pre = None
+        if crawl_cache and args.resume and args.render and os.path.exists(crawl_cache):
+            try:
+                import json as _json
+                with open(crawl_cache, encoding="utf-8") as fh:
+                    pre = _json.load(fh)
+                collected = list(pre.get("collected") or [])
+                post_forms = list(pre.get("post_forms") or [])
+                hash_routes = list(pre.get("hash_routes") or [])
+                print("[devam] crawl onbellekten yuklendi: %d uc, render surdurulecek"
+                      % len(collected))
+            except Exception as exc:
+                runlog.get().error("crawl-onbellek", exc)
+                pre = None
+                collected = []
+        if pre is None and args.passive:
             if args.passive_sources:
                 psources = [s.strip() for s in args.passive_sources.split(",") if s.strip()]
             else:
@@ -500,7 +522,7 @@ def _main(argv=None):
                                        keys=pkeys)
                 collected += found
                 print("[pasif] %s (%s) -> %d url" % (d, ",".join(psources), len(found)))
-        if args.auto or args.crawl is not None:
+        if pre is None and (args.auto or args.crawl is not None):
             depth = args.crawl if args.crawl is not None else (2 if args.auto else 1)
             try:
                 collected += crawl.discover(client, permitted, sc, depth=depth,
@@ -513,9 +535,15 @@ def _main(argv=None):
                 sys.stderr.write("[uyari] crawl hatasi, tohumlarla devam: %s\n"
                                  % type(exc).__name__)
                 collected += list(permitted)
-        if args.render and render_mark and os.path.exists(render_mark):
-            print("[devam] onceki kosuda render takildi, render atlaniyor")
-        elif args.render and render.available():
+        if pre is None and crawl_cache and args.render:
+            try:
+                import json as _json
+                with open(crawl_cache, "w", encoding="utf-8") as fh:
+                    _json.dump({"collected": collected, "post_forms": post_forms,
+                                "hash_routes": hash_routes}, fh, default=str)
+            except Exception as exc:
+                runlog.get().error("crawl-onbellek", exc)
+        if args.render and render.available():
             try:
                 n_hosts = max(1, len({refine.host(u) for u in permitted}))
                 rendpoints = render.render_crawl(permitted, sc, mode=mode,
@@ -529,8 +557,8 @@ def _main(argv=None):
                                                  headers=_header_dict(args.headers),
                                                  rps=args.rps or stealth["rps"],
                                                  stall_limit=args.stall_limit,
-                                                 stall_exit=_stall_exit_fn(
-                                                     None, marker=render_mark))
+                                                 stall_exit=_stall_exit_fn(None),
+                                                 journal=render_journal)
                 collected += list(rendpoints)
                 print("[render] %d JS-render uc" % len(rendpoints))
             except Exception as exc:
@@ -851,8 +879,13 @@ def _main(argv=None):
                 print("[devam] %d is atlanacak, %d bulgu yuklendi (%s)"
                       % (len(st.done), len(st.findings), args.state_path))
                 for k in st.stalled:
-                    print("[devam] onceki kosuda tarayici takildi, atlaniyor: %s" % k)
-                    runlog.get().event("takildi-atlandi", u=str(k))
+                    if k in st.retry:
+                        print("[devam] onceki kosuda tarayici takildi, sonda bir kez yeniden "
+                              "denenecek: %s" % k)
+                    else:
+                        print("[devam] tarayici bu iste iki kez takildi, atlaniyor: %s" % k)
+                    runlog.get().event("takildi-atlandi", u=str(k),
+                                       yeniden=bool(k in st.retry))
         except Exception as exc:
             sys.stderr.write("[uyari] durum dosyasi acilamadi: %s\n" % type(exc).__name__)
             st = None
@@ -866,16 +899,22 @@ def _main(argv=None):
                           graphql=graphql, dom_urls=dom_list,
                           prefilter=not args.no_prefilter, on_update=_flush_report,
                           on_progress=(None if args.verbose else _scan_progress),
-                          do_harvest=False, recall=args.recall, state=st)
+                          do_harvest=False, recall=args.recall, state=st,
+                          waf_retry_wait=(None if args.waf_retry_wait < 0
+                                          else args.waf_retry_wait))
     interrupted = result.get("interrupted")
     if interrupted:
         _INTERRUPTED = True
     cov = result.get("coverage") or {}
     if cov:
-        print("[kapsam] %d GET hedef, %d ag hatasi, %d http>=400, %d waf-blok, %d isci hatasi"
+        print("[kapsam] %d GET hedef, %d ag hatasi, %d http>=400, %d engelli (WAF ya da kapali), "
+              "%d isci hatasi"
               % (cov.get("get_targets", 0), cov.get("net_fail", 0),
                  cov.get("http_error", 0), cov.get("waf_blocked", 0),
                  cov.get("worker_error", 0)))
+        if cov.get("waf_retry"):
+            print("[kapsam] engelli %d parametre beklemeden sonra yeniden denendi, "
+                  "%d hala engelli" % (cov["waf_retry"], cov.get("waf_retry_still", 0)))
         gt = cov.get("get_targets", 0)
         if gt and (cov.get("net_fail", 0) + cov.get("worker_error", 0)) >= gt:
             print("[kapsam] UYARI: hedeflerin tamami hata verdi, tarama guvenilir DEGIL")
@@ -999,7 +1038,10 @@ def _main(argv=None):
                                stall_limit=args.stall_limit,
                                stall_exit=_stall_exit_fn(st),
                                stall_hard=st is not None,
-                               stalled=(st.stalled if st is not None else None))
+                               stalled=(st.stalled if st is not None else None),
+                               retry=(st.retry if st is not None else None),
+                               on_retry_start=(st.mark_retry_start if st is not None
+                                               else None))
         except Exception as exc:
             sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
                              % type(exc).__name__)
@@ -1019,6 +1061,12 @@ def _main(argv=None):
             if csum.get("taint_hits_skipped"):
                 print("[dogrulama] %d kaynak-sink akisi kacislandigi ya da sinir "
                       "yuzunden denenmedi" % csum["taint_hits_skipped"])
+            if csum.get("retried"):
+                print("[dogrulama] takilan %d is sonda yeniden denendi, %d tamamlandi"
+                      % (csum["retried"], csum.get("retry_ok", 0)))
+            nc = getattr(runlog.get(), "n_cached", 0)
+            if nc:
+                print("[dogrulama] %d script/stil istegi tarayici onbelleginden verildi" % nc)
             if csum.get("interrupted"):
                 interrupted = True
                 print("[dogrulama] kesildi: o ana kadarki sonuclar yaziliyor")

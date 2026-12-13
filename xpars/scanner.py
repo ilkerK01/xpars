@@ -4,6 +4,7 @@ import concurrent.futures as cf
 import re
 import sys
 import threading
+import time
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from . import crlf as crlf_mod
@@ -69,6 +70,9 @@ WAF_STREAK = 20
 WAF_STREAK_HOT = 6
 WAF_HOT_AFTER = 2
 _WAF_CUTS = {}
+WAF_RETRY_WAIT = 300.0
+BLOCK_WHY = ("waf-taban-engeli", "kapali-sayfa")
+_WAF_T = {}
 RECALL_PARAM_BUDGET = 3000
 SPLIT_GROUPS = ("<", ">", "'", '"', "`", "();/{}=&\\")
 
@@ -159,6 +163,8 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                 if _is_block(pr, base_code):
                     blocked += 1
                     streak += 1
+                    if host is not None:
+                        _WAF_T[host] = time.time()
                     if cut_at and streak >= cut_at and not working:
                         if stats is not None:
                             stats["waf_cutoff"] = streak
@@ -277,12 +283,20 @@ def _split_probe(send, mk, recall=False, base_code=None):
             "confirmed_any": any(r["confirmed"] for r in refs), "split": True}
 
 
+def _block_kind(resp, body, orig_blocked):
+    if getattr(resp, "status_code", 0) == 429 or _block_text(body):
+        return "waf-taban-engeli"
+    if orig_blocked:
+        return "kapali-sayfa"
+    return "waf-taban-engeli"
+
+
 def _dead(why, resp=None):
     return {"mode": "dead", "why": why,
             "status": getattr(resp, "status_code", None) if resp is not None else None}
 
 
-def _probe_reflection(send, mk, recall=False, allow_shape=True):
+def _probe_reflection(send, mk, recall=False, allow_shape=True, orig_blocked=None):
     base = send(mk)
     if base is None:
         return _dead("yanit-yok")
@@ -292,7 +306,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
         return _dead("govde-okunamadi", base)
     natural = mk in (bbody or "") and not _block_text(bbody)
     if waf.blocked(base) and not recall and not natural:
-        return _dead("waf-taban-engeli", base)
+        return _dead(_block_kind(base, bbody, orig_blocked), base)
     base_code = getattr(base, "status_code", None) if natural else None
     prefix = ""
     if allow_shape and not _seen_in(mk, bbody):
@@ -310,7 +324,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
         return (mk in txt) or (recall and mk.lower() in txt.lower())
 
     if waf.blocked(base) and recall and not _seen(bbody):
-        return _dead("waf-taban-engeli", base)
+        return _dead(_block_kind(base, bbody, orig_blocked), base)
     reachable = _seen(bbody)
     win = 200 if recall else None
     presp = send(detect.probe_value(mk))
@@ -371,6 +385,8 @@ def _log_param(pr, method, url, param, verdict, f=None, pstats=None, working=(),
               "mode": pr.get("mode"), "kod": pr.get("status")}
         if pr.get("why"):
             ev["neden"] = pr["why"]
+        if pr.get("retry"):
+            ev["tekrar"] = True
         if pr.get("mode") not in (None, "dead"):
             cm = pr.get("char_map") or {}
             ev["ctx"] = list(pr.get("contexts") or [])
@@ -497,10 +513,13 @@ def _field_default(name, values):
     return "1"
 
 
-def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False):
+def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False,
+             orig_blocked=None, only=None, blocked_out=None, retry=False):
     findings = []
     blind_sent = []
     for name in params.injectable(url):
+        if only is not None and name not in only:
+            continue
         mk = payloads.marker()
 
         def send(p, _n=name):
@@ -509,7 +528,14 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk, recall), "GET", url, name, mk,
+        pr = _probe_reflection(send, mk, recall, orig_blocked=orig_blocked)
+        if pr is not None and retry:
+            pr["retry"] = True
+        if pr is not None and pr.get("why") in BLOCK_WHY:
+            _WAF_T[refine.host(url)] = time.time()
+            if blocked_out is not None:
+                blocked_out.append(name)
+        f = _build_finding(pr, "GET", url, name, mk,
                            payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
@@ -1065,11 +1091,85 @@ def harvest_collect(client, urls, permitted=None, cap=40):
     return agg, inject
 
 
+def _waf_retry(client, pending, wait_s, result, stats, state, payloads_list, evade, recall,
+               prefilter, on_update, seen_t=None):
+    if not pending:
+        return
+    for u, w in (seen_t or {}).items():
+        h = refine.host(u)
+        if w > _WAF_T.get(h, 0.0):
+            _WAF_T[h] = w
+    by_host = {}
+    for u in pending:
+        by_host.setdefault(refine.host(u), []).append(u)
+    rl = runlog.get()
+    rl.event("waf-yeniden", sayi=sum(len(v) for v in pending.values()), url=len(pending),
+             host=len(by_host),
+             bekleme=round(max(0.0, max(_WAF_T.get(h, 0.0) for h in by_host) + wait_s
+                               - time.time()), 1))
+    while by_host and not _STOP.is_set():
+        h = min(by_host, key=lambda x: _WAF_T.get(x, 0.0))
+        ready = _WAF_T.get(h, 0.0) + wait_s
+        if ready > time.time():
+            time.sleep(min(1.0, ready - time.time()))
+            continue
+        for u in sorted(by_host.pop(h)):
+            if _STOP.is_set():
+                return
+            _retry_one(client, u, pending[u], result, stats, state, payloads_list, evade,
+                       recall, prefilter, on_update)
+
+
+def _retry_one(client, u, names, result, stats, state, payloads_list, evade, recall,
+               prefilter, on_update):
+    names = set(names)
+    orig_blocked = None
+    kind = None
+    if prefilter:
+        try:
+            resp = client.get(u)
+            orig_blocked = waf.blocked(resp)
+            if orig_blocked:
+                try:
+                    body = resp.text
+                except Exception:
+                    body = ""
+                kind = _block_kind(resp, body, True)
+        except Exception:
+            orig_blocked = None
+    still = []
+    finds = []
+    if orig_blocked:
+        still = sorted(names)
+        for name in still:
+            runlog.get().event("param", m="GET", u=u, p=name, karar=kind, neden=kind,
+                               kod=getattr(resp, "status_code", None), tekrar=True,
+                               ozgun_engelli=True)
+    else:
+        finds, _ = scan_url(client, u, payloads_list, None, evade, recall,
+                            orig_blocked=orig_blocked, only=names, blocked_out=still,
+                            retry=True)
+    stats["waf_retry"] += len(names)
+    stats["waf_retry_still"] += len(still)
+    result["findings"].extend(finds)
+    if state is not None:
+        try:
+            state.mark("RETRY GET " + str(u), finds)
+        except Exception:
+            pass
+    if finds and on_update is not None:
+        try:
+            on_update(result)
+        except Exception:
+            pass
+
+
 def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=None,
          crlf=False, stop_on_confirm=False, evade=False, header_scan=False,
          json_forms=None, path_scan=False, multipart=False, json_templates=None,
          csti=False, graphql=None, dom_urls=None, prefilter=True, on_update=None,
-         on_progress=None, do_harvest=False, recall=False, state=None):
+         on_progress=None, do_harvest=False, recall=False, state=None,
+         waf_retry_wait=None):
     result = {"findings": [], "dom": [], "dom_pages": [], "blind_sent": [],
               "interrupted": False}
     if state is not None:
@@ -1079,7 +1179,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
     confirmed = set()
     lock = threading.Lock()
     stats = {"get_targets": 0, "net_fail": 0, "http_error": 0, "waf_blocked": 0,
-             "worker_error": 0}
+             "worker_error": 0, "waf_retry": 0, "waf_retry_still": 0}
+    blocked_map = {}
 
     def run_get(u):
         if _STOP.is_set():
@@ -1088,6 +1189,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             with lock:
                 if _host(u) in confirmed:
                     return [], []
+        orig_blocked = None
         if prefilter:
             try:
                 base = client.get(u)
@@ -1098,13 +1200,19 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                     stats["net_fail"] += 1
                 return [], []
             code = getattr(base, "status_code", 0)
-            if waf.blocked(base):
+            orig_blocked = waf.blocked(base)
+            if orig_blocked:
                 with lock:
                     stats["waf_blocked"] += 1
             elif code >= 400:
                 with lock:
                     stats["http_error"] += 1
-        finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall)
+        blocked = []
+        finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall,
+                                     orig_blocked=orig_blocked, blocked_out=blocked)
+        if blocked:
+            with lock:
+                blocked_map[u] = blocked
         if crlf and not _STOP.is_set():
             finds = finds + crlf_mod.scan_crlf(client, u)
         if path_scan and not _STOP.is_set() and (recall or not _path_scan_futile(client, u)):
@@ -1172,6 +1280,9 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                 try:
                     from .state import job_key
                     kind, item = futures[fut]
+                    if kind == "GET" and item in blocked_map:
+                        state.mark_waf_retry(item, blocked_map[item],
+                                             _WAF_T.get(refine.host(item)))
                     state.mark(job_key(kind, item), finds)
                 except Exception:
                     pass
@@ -1198,6 +1309,19 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             pool.shutdown(wait=False)
+    if waf_retry_wait is not None and not result["interrupted"] and not _STOP.is_set():
+        pending = dict(getattr(state, "waf_retry", None) or {}) if state is not None else {}
+        pending.update(blocked_map)
+        if state is not None:
+            pending = {u: n for u, n in pending.items()
+                       if "RETRY GET " + str(u) not in state.done}
+        try:
+            _waf_retry(client, pending, waf_retry_wait, result, stats, state,
+                       payloads_list, evade, recall, prefilter, on_update,
+                       seen_t=(getattr(state, "waf_t", None) if state is not None else None))
+        except KeyboardInterrupt:
+            result["interrupted"] = True
+            _STOP.set()
     if not result["interrupted"] and state is not None and \
             getattr(state, "dompass", None) is not None:
         result["dom"] = [dict(x) for x in state.dompass[0]]

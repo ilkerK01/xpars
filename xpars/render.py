@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
+import os
 import secrets
 import threading
 import time
 
 from urllib.parse import urlencode
 
-from . import refine, runlog
+from . import rcache, refine, runlog
 
 _LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
@@ -56,9 +58,40 @@ def _forms(page):
         return []
 
 
+def _load_journal(path):
+    done, starts = {}, {}
+    if not path or not os.path.exists(path):
+        return done, starts
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            u = rec.get("u")
+            if rec.get("t") == "s":
+                starts[u] = starts.get(u, 0) + 1
+            elif rec.get("t") == "d":
+                done[u] = rec
+    return done, starts
+
+
+def _jwrite(path, rec):
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+
+
 def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                  per_host=8, forms_out=None, on_progress=None, user_agent=None,
-                 headers=None, rps=0.0, stall_limit=None, stall_exit=None):
+                 headers=None, rps=0.0, stall_limit=None, stall_exit=None,
+                 journal=None, cache=True):
     if not available():
         return set()
     seeds = [refine.normalize(s) for s in seeds]
@@ -70,14 +103,33 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
     from playwright.sync_api import sync_playwright
     endpoints = set()
     host_count = {}
+    visited = set()
+    frontier = list(seeds)
+    done_j, starts = _load_journal(journal)
+    for u, rec in done_j.items():
+        visited.add(u)
+        h = refine.host(u)
+        host_count[h] = host_count.get(h, 0) + 1
+        endpoints.update(rec.get("e") or [])
+        if forms_out is not None:
+            forms_out.extend(rec.get("f") or [])
+        frontier.extend(x for x in rec.get("l") or [] if x not in done_j)
+    dead = {u for u, n in starts.items() if u not in done_j and n >= 2}
+    again = [u for u, n in starts.items() if u not in done_j and n == 1]
+    for u in dead:
+        visited.add(u)
+        h = refine.host(u)
+        host_count[h] = host_count.get(h, 0) + 1
+    frontier = again + frontier
     try:
         pw = sync_playwright().start()
     except Exception:
-        return set()
+        return endpoints
     tag = "xpars" + secrets.token_hex(6)
     wd = {"tick": None, "killed": False, "kill_t": 0.0, "label": None}
     stop = threading.Event()
     limit = stall_limit or max(60.0, timeout * 6)
+    hard = bool(journal and stall_exit)
 
     def _watch():
         from .confirm import _kill_tagged
@@ -93,6 +145,8 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                 runlog.get().error("render-takildi",
                                    RuntimeError("%d sn ilerleme yok" % int(time.monotonic() - t)),
                                    sayfa=wd["label"])
+                if hard:
+                    stall_exit("render:%s" % wd["label"])
                 _kill_tagged(tag)
 
     threading.Thread(target=_watch, daemon=True).start()
@@ -109,14 +163,17 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                 pass
         gap = (1.0 / rps) if rps and rps > 0 else 0.0
         last = [0.0]
+        rc = rcache.ResCache() if cache else None
 
-        def _paced(route):
+        def _route(route):
             try:
-                if route.request.is_navigation_request():
+                if gap and route.request.is_navigation_request():
                     w = gap - (time.monotonic() - last[0])
                     if w > 0:
                         time.sleep(w)
                     last[0] = time.monotonic()
+                if rc is not None and rc.serve(route):
+                    return
             except Exception:
                 pass
             try:
@@ -127,15 +184,18 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                 except Exception:
                     pass
 
-        if gap:
+        if gap or rc is not None:
             try:
-                ctx.route("**/*", _paced)
+                ctx.route("**/*", _route)
+            except Exception:
+                pass
+        if rc is not None:
+            try:
+                rc.attach(ctx)
             except Exception:
                 pass
         ctx.set_default_navigation_timeout(int(timeout * 1000))
         ctx.set_default_timeout(int(timeout * 1000))
-        visited = set()
-        frontier = list(seeds)
         while frontier and len(visited) < max_pages and not wd["killed"]:
             url = frontier.pop(0)
             if url in visited:
@@ -148,6 +208,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             captured = set()
             wd["label"] = url
             wd["tick"] = time.monotonic()
+            _jwrite(journal, {"t": "s", "u": url})
             page = ctx.new_page()
             runlog.get().watch_page(page)
             page.on("request", lambda req, c=captured: c.add((req.resource_type, req.url)))
@@ -168,34 +229,42 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     page.close()
                 except Exception:
                     pass
+            if wd["killed"]:
+                break
             wd["tick"] = None
+            page_eps, page_posts, page_links = set(), [], []
             for rtype, ru in captured:
                 if rtype not in _KEEP_TYPES:
                     continue
                 cand = (ru or "").split("#")[0]
                 if cand.startswith(("http://", "https://")) \
                         and _in_scope(cand, seed_hosts, seed_rdns, mode, scope):
-                    endpoints.add(cand)
+                    page_eps.add(cand)
             for href in links:
                 absu = (href or "").split("#")[0]
                 if not absu.startswith(("http://", "https://")):
                     continue
                 if not _in_scope(absu, seed_hosts, seed_rdns, mode, scope):
                     continue
-                endpoints.add(absu)
+                page_eps.add(absu)
                 if absu not in visited and len(frontier) < max_pages * 4:
                     frontier.append(absu)
+                    page_links.append(absu)
             for form in forms:
                 action = (form.get("action") or url).split("#")[0]
                 fields = form.get("fields") or []
                 if not fields or not _in_scope(action, seed_hosts, seed_rdns, mode, scope):
                     continue
                 if form.get("method") == "post":
-                    if forms_out is not None:
-                        forms_out.append({"action": action, "fields": fields, "values": {}})
+                    page_posts.append({"action": action, "fields": fields, "values": {}})
                 else:
                     q = urlencode([(f, "1") for f in fields])
-                    endpoints.add(action + ("&" if "?" in action else "?") + q)
+                    page_eps.add(action + ("&" if "?" in action else "?") + q)
+            endpoints.update(page_eps)
+            if forms_out is not None:
+                forms_out.extend(page_posts)
+            _jwrite(journal, {"t": "d", "u": url, "e": sorted(page_eps), "f": page_posts,
+                              "l": page_links})
             if on_progress is not None:
                 try:
                     on_progress(len(visited), max_pages, h)

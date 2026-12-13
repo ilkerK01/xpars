@@ -26,9 +26,13 @@ class State:
         self.confirmed = {}
         self.tainted = {}
         self.stalled = []
+        self.retry = set()
+        self.waf_retry = {}
+        self.waf_t = {}
         self.dompass = None
         started_t = set()
         started_c = set()
+        retried = set()
         self.lock = threading.Lock()
         if resume and os.path.exists(path):
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -54,6 +58,12 @@ class State:
                         started_t.add(rec.get("k"))
                     elif rec.get("t") == "confirm-start":
                         started_c.add(rec.get("k"))
+                    elif rec.get("t") == "retry-start":
+                        retried.add(rec.get("k"))
+                    elif rec.get("t") == "waf-retry" and isinstance(rec.get("p"), list):
+                        self.waf_retry[rec.get("k")] = rec["p"]
+                        if isinstance(rec.get("w"), (int, float)):
+                            self.waf_t[rec.get("k")] = rec["w"]
             for k in started_t:
                 if k not in self.tainted:
                     self.tainted[k] = []
@@ -63,6 +73,9 @@ class State:
                     self.confirmed[k] = {"verified": False,
                                          "verify_skip": "onceki kosuda tarayici takildi"}
                     self.stalled.append(k)
+            self.retry = {k for k in self.stalled if k not in retried}
+            self.waf_retry = {k: v for k, v in self.waf_retry.items()
+                              if "RETRY GET " + str(k) not in self.done}
         mode = "a" if resume else "w"
         self.fh = open(path, mode, encoding="utf-8")
 
@@ -100,6 +113,17 @@ class State:
 
     def mark_confirm_start(self, key):
         self._write({"t": "confirm-start", "k": key})
+
+    def mark_retry_start(self, key):
+        self._write({"t": "retry-start", "k": key})
+
+    def mark_waf_retry(self, url, names, when=None):
+        self.waf_retry[url] = list(names)
+        rec = {"t": "waf-retry", "k": url, "p": list(names)}
+        if when:
+            self.waf_t[url] = when
+            rec["w"] = when
+        self._write(rec)
 
     def mark_taint(self, key, leads):
         self.tainted[key] = leads

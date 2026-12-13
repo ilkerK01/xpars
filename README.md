@@ -88,15 +88,24 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
   - Tarayıcı aşaması `--user-agent`, `-H`, `--cookie` ve `--rps` ayarlarına uyar (hız
     sınırı sayfa ve çerçeve açılışlarına uygulanır; sayfanın kendi alt istekleri bekletilmez,
     yoksa sürekli istek atan sayfada kuyruk bitmez); görsel, medya ve font istekleri kesilir.
+    Script ve stil dosyalarını tarayıcının kendisi indirir; gelen yanıt bellekte tutulur ve
+    sonraki sayfalarda bellekten verilir (tarayıcı başına 64 MB; `no-store`, `Vary: Cookie`,
+    yönlendirme yanıtları ve 4 MB üstü yanıt önbelleğe girmez; `Set-Cookie` yeniden
+    uygulanmaz).
+    Bellekten verilen yanıt koşu kaydında istek sayılmaz.
     Etkileşim adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
   - Bekçi: bir sayfa işi `--stall-limit` sn (vars. 60 ya da 6 x `--confirm-timeout`)
     ilerlemezse tarayıcı öldürülür. `--state` verilmişse süreç 75 koduyla çıkar; aynı komut
-    `--resume` ile yeniden koşunca takılan sayfa (o sayfanın statik DOM adayları dahil)
-    atlanır, biten doğrulamalar (bulgu, DOM izleme, statik DOM) yeniden yapılmaz, keşif (`--crawl`, `--render`)
-    `<state>.kesif.json` önbelleğinden gelir, statik DOM geçişi tekrarlanmaz. Render takıldıysa
-    `<state>.render-takildi` işareti yazılır ve devamda render atlanır. `--state` yoksa
-    yeni tarayıcıyla sıradaki sayfadan sürülür; o da 30 sn içinde toparlanmazsa süreç 75
-    ile çıkar. Takılma anının yığın dökümü koşu klasöründe `takilma-yigini.txt`.
+    `--resume` ile yeniden koşunca takılan iş (o sayfanın statik DOM adayları dahil) önce
+    atlanır, en sonda bir kez yeniden denenir; ikinci kez takılan iş kalıcı olarak atlanır.
+    Biten doğrulamalar (bulgu, DOM izleme, statik DOM) yeniden yapılmaz, keşif (`--crawl`,
+    `--render`) `<state>.kesif.json` önbelleğinden gelir, statik DOM geçişi tekrarlanmaz.
+    Render her sayfayı `<state>.render.jsonl` günlüğüne, render öncesi crawl sonucunu
+    `<state>.kesif-crawl.json` dosyasına yazar; devamda crawl yeniden yapılmaz, biten sayfalar
+    yeniden açılmaz, takılan sayfa ilk iş olarak bir kez daha açılır. `--resume` verilmezse
+    bu iki dosya silinir. `--state` yoksa doğrulamada takılan iş yeni tarayıcıyla sonda bir
+    kez denenir, render ise o ana kadar bulduklarıyla biter; tarayıcı 30 sn içinde
+    toparlanmazsa süreç 75 ile çıkar. Takılma anının yığın dökümü koşu klasöründe `takilma-yigini.txt`.
     Sarmalayıcıda 75 kodunu `--resume` ile yeniden başlatmak yeterlidir.
     DOM izleme yalnız HTML yanıtlı sayfalara yapılır.
   - **Çalışma anı DOM izleme**: her sayfa, kaynaklara (query adları, `#/` rota parametreleri,
@@ -173,6 +182,16 @@ Genişletilmiş yetenekler:
     eklenir (hepsi anahtarsız).
 - WAF/CDN parmak izi her host icin otomatik calisir (Cloudflare, Akamai, Imperva, Sucuri,
   PerimeterX, F5, Barracuda, CloudFront, DataDome...). `--no-waf` ile kapatilir.
+- Taban istekte engellenen GET parametresi ikiye ayrılır: özgün URL de engelli ve sayfada
+  engel metni yoksa `kapali-sayfa` (herkese kapalı sayfa ya da host çapında metinsiz IP
+  engeli); engel metni, 429 ya da yalnız işaretli istekte engel varsa `waf-taban-engeli`
+  (sitenin kendi 403 sayfası da buraya düşebilir). İkisi de tarama sonunda, o hosttaki son
+  engelden (taban ya da yük isteği) `--waf-retry-wait` sn (vars. 300, negatif = kapalı)
+  sonra bir kez yeniden denenir: önce özgün URL'ye tek istek gider, hâlâ engelliyse
+  parametreler denenmeden "hâlâ engelli" sayılır, açıldıysa parametreler baştan taranır.
+  `--state` ile bekleyen liste ve son engel zamanı devamda korunur. POST, JSON, başlık ve
+  yol enjeksiyonu yeniden denenmez; yük aşamasında WAF kesicisine takılan parametre de
+  yeniden denenmez (aynı yükler engeli yeniden tetikler).
 - `--stop-on-confirm`: bir host doğrulanınca o host için kalan hedefleri atla (varsayılan
   KAPALI; tam kapsam korunur).
 - `--param-budget N`: parametre başına en fazla payload isteği (varsayılan 600, `--recall`
@@ -201,7 +220,8 @@ o ana kadarki kayıt kalır.
   halde bulgu çıkmayan parametreler, bütçesi biten parametreler, WAF engelleri, tespit
   edilip tarayıcıda doğrulanmayanlar, görülüp doğrulanamayan DOM akışları.
 - `olaylar.jsonl`: her parametre için karar ve nedeni (`bulgu`, `yansima-yok`,
-  `yansidi-kirilma-yok`, `prob-yansimadi`, `waf-taban-engeli`, `yanit-yok`), bağlam,
+  `yansidi-kirilma-yok`, `prob-yansimadi`, `waf-taban-engeli`, `kapali-sayfa`, `yanit-yok`;
+  yeniden denemede `tekrar`), bağlam,
   ham kalan karakterler, gönderilen yük sayısı, yanıttan kesit; her tarayıcı doğrulaması;
   her DOM izleme sayfasının kaynak, sink, kaçış ve sonuç izi; hatalar.
 - `istekler.jsonl`: her HTTP isteği (yöntem, URL, durum, süre, bayt); `B-` önekli
