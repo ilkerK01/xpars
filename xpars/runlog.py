@@ -321,6 +321,9 @@ class RunLog:
                 add("butce", "%s ctx=%s" % (where, kw.get("ctx")))
             if v == "waf-taban-engeli" or kw.get("conf") == "behind-waf":
                 add("waf", "%s kod=%s" % (where, kw.get("kod")))
+            elif kw.get("waf_kesildi"):
+                add("waf", "%s yuk engeli, %s ardisik 403 sonrasi birakildi ctx=%s ham=%s" % (
+                    where, kw.get("waf_kesildi"), kw.get("ctx"), kw.get("ham")))
             if v == "prob-yansimadi":
                 add("prob", where)
         elif kind == "dogrulama" and not kw.get("verified"):

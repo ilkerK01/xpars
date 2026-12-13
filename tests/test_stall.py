@@ -177,3 +177,44 @@ def test_cli_resume_uses_discovery_cache(srv, tmp_path):
     assert r2.returncode == 0, r2.stderr[-800:]
     assert "kesif onbellekten" in r2.stdout
     assert "[kesif]" not in r2.stdout
+
+
+class W(BaseHTTPRequestHandler):
+    hits = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        from urllib.parse import parse_qs, urlparse
+        q = parse_qs(urlparse(self.path).query).get("q", [""])[0]
+        bad = any(k in q.lower() for k in ("alert", "onerror", "<svg", "<img", "script",
+                                            "prompt", "confirm", "javascript"))
+        if bad:
+            type(self).hits += 1
+            b, code = b"<html><body>Request blocked by WAF</body></html>", 403
+        else:
+            b, code = ("<html><body><p>" + q + "</p></body></html>").encode(), 200
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+
+def test_payload_waf_streak_cutoff():
+    s = ThreadingHTTPServer(("127.0.0.1", 0), W)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % s.server_address[1]
+    try:
+        scanner._WAF_CUTS.clear()
+        from xpars import payloads
+        res = scanner.scan(http.Client(timeout=5), [base + "/a?q=1", base + "/b?q=1",
+                                                    base + "/c?q=1"], threads=1,
+                           payloads_list=payloads.load())
+        assert W.hits <= scanner.WAF_STREAK * 2 + scanner.WAF_STREAK_HOT + 5, W.hits
+        fs = [f for f in res["findings"] if f.get("waf_cutoff")]
+        assert fs, res["findings"]
+    finally:
+        s.shutdown()
+        scanner._WAF_CUTS.clear()

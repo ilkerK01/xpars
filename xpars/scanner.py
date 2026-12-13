@@ -65,6 +65,10 @@ ALL_PAYLOAD_CONTEXTS = ("html", "attribute", "attribute_unquoted", "script",
 
 PARAM_BUDGET = None
 DEFAULT_PARAM_BUDGET = 600
+WAF_STREAK = 20
+WAF_STREAK_HOT = 6
+WAF_HOT_AFTER = 2
+_WAF_CUTS = {}
 RECALL_PARAM_BUDGET = 3000
 SPLIT_GROUPS = ("<", ">", "'", '"', "`", "();/{}=&\\")
 
@@ -117,11 +121,14 @@ def _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden):
 
 def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                     recall=False, broaden=False, prefix="", require_tag=False,
-                    keep=None, budget=None, stats=None, base_code=None):
+                    keep=None, budget=None, stats=None, base_code=None, host=None):
     working = []
     tried = set()
     cache = {}
     blocked = 0
+    streak = 0
+    hot = host is not None and _WAF_CUTS.get(host, 0) >= WAF_HOT_AFTER
+    cut_at = WAF_STREAK_HOT if hot else WAF_STREAK
     limit = DEFAULT_PARAM_BUDGET if budget is None else budget
     sent = 0
     if not payloads_list:
@@ -151,6 +158,15 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                 cache[p] = pr
                 if _is_block(pr, base_code):
                     blocked += 1
+                    streak += 1
+                    if cut_at and streak >= cut_at and not working:
+                        if stats is not None:
+                            stats["waf_cutoff"] = streak
+                        if host is not None:
+                            _WAF_CUTS[host] = _WAF_CUTS.get(host, 0) + 1
+                        return working, blocked
+                else:
+                    streak = 0
             if pr is None or _is_block(pr, base_code):
                 continue
             try:
@@ -376,6 +392,8 @@ def _log_param(pr, method, url, param, verdict, f=None, pstats=None, working=(),
             ev["gonderilen"] = pstats.get("sent", 0)
             if pstats.get("budget_exhausted"):
                 ev["butce_bitti"] = True
+            if pstats.get("waf_cutoff"):
+                ev["waf_kesildi"] = pstats["waf_cutoff"]
         if blocked:
             ev["engellenen"] = blocked
         if working:
@@ -420,6 +438,7 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
                                            require_tag=pr["mode"] == "waf",
                                            keep=keep, stats=pstats,
                                            base_code=pr.get("base_code"),
+                                           host=refine.host(url),
                                            budget=(PARAM_BUDGET if PARAM_BUDGET is not None
                                                    else (RECALL_PARAM_BUDGET if recall
                                                          else DEFAULT_PARAM_BUDGET)))
@@ -451,6 +470,8 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
             f["how"] = "recall-reflection"
         if blocked and not working:
             f["probe_blocked"] = blocked
+        if pstats.get("waf_cutoff"):
+            f["waf_cutoff"] = pstats["waf_cutoff"]
         _log_param(pr, method, url, param, "bulgu", f, pstats, working, blocked)
         return f
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
