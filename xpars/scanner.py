@@ -1174,12 +1174,22 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             pool.shutdown(wait=False)
-    if not result["interrupted"]:
+    if not result["interrupted"] and state is not None and \
+            getattr(state, "dompass", None) is not None:
+        result["dom"] = [dict(x) for x in state.dompass[0]]
+        result["dom_pages"].extend(dict(x) for x in state.dompass[1])
+    elif not result["interrupted"]:
         try:
             result["dom"] = _dom_pass(client, dom_urls if dom_urls is not None else list(urls),
                                       pages_out=result["dom_pages"])
-        except Exception:
+        except Exception as exc:
+            runlog.get().error("dom-statik-gecis", exc)
             result["dom"] = []
+        if state is not None and not _STOP.is_set() and hasattr(state, "mark_dompass"):
+            try:
+                state.mark_dompass(result["dom"], result["dom_pages"])
+            except Exception:
+                pass
     if do_harvest and not result["interrupted"]:
         try:
             result["harvest"] = harvest_pass(

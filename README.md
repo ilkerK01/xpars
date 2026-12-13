@@ -89,9 +89,15 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
     sınırı sayfa ve çerçeve açılışlarına uygulanır; sayfanın kendi alt istekleri bekletilmez,
     yoksa sürekli istek atan sayfada kuyruk bitmez); görsel, medya ve font istekleri kesilir.
     Etkileşim adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
-  - Bekçi: bir sayfa işi 60 sn (ya da 6 x `--confirm-timeout`) ilerlemezse tarayıcı
-    öldürülür, yenisi açılır ve sıradaki sayfadan devam edilir; olay koşu kaydına
-    `tarayici-takildi` olarak düşer. DOM izleme yalnız HTML yanıtlı sayfalara yapılır.
+  - Bekçi: bir sayfa işi `--stall-limit` sn (vars. 60 ya da 6 x `--confirm-timeout`)
+    ilerlemezse tarayıcı öldürülür. `--state` verilmişse süreç 75 koduyla çıkar; aynı komut
+    `--resume` ile yeniden koşunca takılan sayfa atlanır, keşif (`--crawl`, `--render`)
+    `<state>.kesif.json` önbelleğinden gelir, statik DOM geçişi tekrarlanmaz. Render takıldıysa
+    `<state>.render-takildi` işareti yazılır ve devamda render atlanır. `--state` yoksa
+    yeni tarayıcıyla sıradaki sayfadan sürülür; o da 30 sn içinde toparlanmazsa süreç 75
+    ile çıkar. Takılma anının yığın dökümü koşu klasöründe `takilma-yigini.txt`.
+    Sarmalayıcıda 75 kodunu `--resume` ile yeniden başlatmak yeterlidir.
+    DOM izleme yalnız HTML yanıtlı sayfalara yapılır.
   - **Çalışma anı DOM izleme**: her sayfa, kaynaklara (query adları, `#/` rota parametreleri,
     hash ve hash içi `ad=değer` çiftleri, `window.name`, `postMessage`) ayrı kanarya konarak
     açılır. `postMessage` yabancı origin, hedef host adını içeren sahte origin'ler ve sayfa

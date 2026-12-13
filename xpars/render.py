@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import secrets
+import threading
 import time
 
 from urllib.parse import urlencode
@@ -56,7 +58,7 @@ def _forms(page):
 
 def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                  per_host=8, forms_out=None, on_progress=None, user_agent=None,
-                 headers=None, rps=0.0):
+                 headers=None, rps=0.0, stall_limit=None, stall_exit=None):
     if not available():
         return set()
     seeds = [refine.normalize(s) for s in seeds]
@@ -72,8 +74,30 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         pw = sync_playwright().start()
     except Exception:
         return set()
+    tag = "xpars" + secrets.token_hex(6)
+    wd = {"tick": None, "killed": False, "kill_t": 0.0, "label": None}
+    stop = threading.Event()
+    limit = stall_limit or max(60.0, timeout * 6)
+
+    def _watch():
+        from .confirm import _kill_tagged
+        while not stop.wait(2.0):
+            t = wd["tick"]
+            if wd["killed"]:
+                if t is not None and stall_exit and time.monotonic() - wd["kill_t"] > 30:
+                    stall_exit("render:%s" % wd["label"])
+                continue
+            if t is not None and time.monotonic() - t > limit:
+                wd["killed"] = True
+                wd["kill_t"] = time.monotonic()
+                runlog.get().error("render-takildi",
+                                   RuntimeError("%d sn ilerleme yok" % int(time.monotonic() - t)),
+                                   sayfa=wd["label"])
+                _kill_tagged(tag)
+
+    threading.Thread(target=_watch, daemon=True).start()
     try:
-        browser = pw.chromium.launch(headless=True, args=_LAUNCH_ARGS)
+        browser = pw.chromium.launch(headless=True, args=list(_LAUNCH_ARGS) + ["--xpars-tag=" + tag])
         kw = {"ignore_https_errors": True}
         if user_agent:
             kw["user_agent"] = user_agent
@@ -112,7 +136,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         ctx.set_default_timeout(int(timeout * 1000))
         visited = set()
         frontier = list(seeds)
-        while frontier and len(visited) < max_pages:
+        while frontier and len(visited) < max_pages and not wd["killed"]:
             url = frontier.pop(0)
             if url in visited:
                 continue
@@ -122,6 +146,8 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             visited.add(url)
             host_count[h] = host_count.get(h, 0) + 1
             captured = set()
+            wd["label"] = url
+            wd["tick"] = time.monotonic()
             page = ctx.new_page()
             runlog.get().watch_page(page)
             page.on("request", lambda req, c=captured: c.add((req.resource_type, req.url)))
@@ -142,6 +168,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     page.close()
                 except Exception:
                     pass
+            wd["tick"] = None
             for rtype, ru in captured:
                 if rtype not in _KEEP_TYPES:
                     continue
@@ -174,6 +201,9 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     on_progress(len(visited), max_pages, h)
                 except Exception:
                     pass
+        if wd["killed"]:
+            wd["label"] = "kapatma"
+            wd["tick"] = time.monotonic()
         try:
             ctx.close()
         except Exception:
@@ -189,4 +219,6 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             pw.stop()
         except Exception:
             pass
+        wd["tick"] = None
+        stop.set()
     return endpoints

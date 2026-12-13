@@ -403,9 +403,14 @@ class Engine:
 
     def __init__(self, timeout=8.0, headless=True, capture=False, storage_state=None,
                  auth_headers=None, dom_wait=2000, user_agent=None, extra_headers=None,
-                 rps=0.0, block_media=True, stall_limit=None):
+                 rps=0.0, block_media=True, stall_limit=None, stall_exit=None,
+                 stall_hard=False):
         self.dom_wait = dom_wait
         self.stall_limit = stall_limit or max(60.0, timeout * 6)
+        self.stall_exit = stall_exit
+        self.stall_hard = stall_hard
+        self._kill_t = 0.0
+        self._label = None
         self._tag = "xpars" + secrets.token_hex(6)
         self._tick = None
         self._killed = False
@@ -487,7 +492,8 @@ class Engine:
             time.sleep(self.min_gap - gap)
         self._last_nav = time.monotonic()
 
-    def begin(self):
+    def begin(self, label=None):
+        self._label = label
         self._tick = time.monotonic()
 
     def end(self):
@@ -502,14 +508,23 @@ class Engine:
     def _watch(self):
         while not self._stop.wait(2.0):
             t = self._tick
-            if t is None or self._killed:
+            if self._killed:
+                if t is not None and self.stall_exit and \
+                        time.monotonic() - self._kill_t > 30:
+                    self.stall_exit(self._label)
+                continue
+            if t is None:
                 continue
             idle = time.monotonic() - t
             if idle > self.stall_limit:
                 self._killed = True
+                self._kill_t = time.monotonic()
                 runlog.get().error("tarayici-takildi",
-                                   RuntimeError("%d sn ilerleme yok" % int(idle)))
+                                   RuntimeError("%d sn ilerleme yok" % int(idle)),
+                                   sayfa=self._label)
                 _kill_tagged(self._tag)
+                if self.stall_exit and self.stall_hard:
+                    self.stall_exit(self._label)
 
     def _new_page(self):
         if self._tick is not None:
@@ -536,13 +551,13 @@ class Engine:
         return extra
 
     def __exit__(self, *exc):
-        self._stop.set()
         for closer in (lambda: self.ctx.close(), lambda: self.browser.close(),
                        lambda: self._pw.stop()):
             try:
                 closer()
             except Exception:
                 pass
+        self._stop.set()
 
     def _run(self, nav, interact=True, hashnav=False, wait=300) -> list[str]:
         page = self._new_page()
@@ -1500,11 +1515,16 @@ class _EngineBox:
 
     def close(self):
         if self.eng is not None:
+            eng = self.eng
+            self.eng = None
+            if eng._killed:
+                eng.begin("tarayici-kapatma")
             try:
-                self.eng.__exit__(None, None, None)
+                eng.__exit__(None, None, None)
             except Exception:
                 pass
-            self.eng = None
+            eng.end()
+            eng._stop.set()
 
 
 def _log_confirm(f, eng):
@@ -1530,7 +1550,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         storage_state=None, auth_headers=None, dom_wait=2000, pages=None,
         taint_per_host=40, dom_brute_cap=30, on_progress=None, user_agent=None,
         extra_headers=None, rps=0.0, done_confirm=None, on_confirm=None,
-        done_pages=None, on_page=None, stall_limit=None) -> dict:
+        done_pages=None, on_page=None, stall_limit=None, stall_exit=None,
+        on_confirm_start=None, on_page_start=None, stall_hard=False) -> dict:
     dom = dom if dom is not None else []
     done_confirm = done_confirm or {}
     done_pages = done_pages or {}
@@ -1553,7 +1574,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
     box = _EngineBox(dict(timeout=timeout, headless=headless, capture=capture,
                           storage_state=storage_state, auth_headers=auth_headers,
                           dom_wait=dom_wait, user_agent=user_agent,
-                          extra_headers=extra_headers, rps=rps, stall_limit=stall_limit))
+                          extra_headers=extra_headers, rps=rps, stall_limit=stall_limit,
+                          stall_exit=stall_exit, stall_hard=stall_hard))
     try:
         for f in f_targets:
             k = finding_key(f)
@@ -1564,7 +1586,9 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                     summary["confirmed"] += 1
                 continue
             eng = box.get()
-            eng.begin()
+            if on_confirm_start:
+                on_confirm_start(k)
+            eng.begin(f.get("url"))
             try:
                 if eng.confirm_finding(f):
                     summary["confirmed"] += 1
@@ -1593,7 +1617,9 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             else:
                 eng = box.get()
                 eng._last_trace = None
-                eng.begin()
+                if on_page_start:
+                    on_page_start(pg["url"])
+                eng.begin(pg["url"])
                 try:
                     leads = eng.taint_page(pg["url"], pg.get("params") or [],
                                            static_path=bool(pg.get("path_src")),
@@ -1646,7 +1672,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         summary["dom_candidates"] = len(brute) + summary["taint_hits"]
         for d in brute:
             eng = box.get()
-            eng.begin()
+            eng.begin(d.get("url"))
             try:
                 if eng.confirm_dom(d):
                     summary["dom_confirmed"] += 1

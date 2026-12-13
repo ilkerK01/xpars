@@ -97,3 +97,83 @@ def test_render_with_rps_does_not_hang(srv):
     out = _bounded(lambda: render.render_crawl([srv + "/p?q=1"], sc, timeout=8, max_pages=3,
                                                rps=2), 120)
     assert "v" in out, "render rps ile takildi"
+
+
+@NEEDS_PW
+def test_cli_exits_75_on_stall_and_resume_skips_stalled_page(srv, tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+    lst = tmp_path / "u.txt"
+    lst.write_text(srv + "/hang?q=1\n" + srv + "/p?q=1\n", encoding="utf-8")
+    state = str(tmp_path / "st.jsonl")
+    out = str(tmp_path / "o.json")
+    root = str(tmp_path / "runs")
+    env = dict(os.environ)
+    env.pop("XPARS_NO_RUNLOG", None)
+    base = [sys.executable, "-m", "xpars", "--urls", str(lst), "--no-waf", "--timeout", "5",
+            "--rps", "2", "--stall-limit", "12", "--state", state, "-o", out,
+            "--run-dir", root]
+    cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r1 = subprocess.run(base, cwd=cwd, env=env, capture_output=True, text=True,
+                        timeout=300, errors="replace")
+    assert r1.returncode == 75, r1.stderr[-800:]
+    runs = sorted(os.listdir(root))
+    meta = json.load(open(os.path.join(root, runs[0], "calisma.json"), encoding="utf-8"))
+    assert meta["durum"] == "takildi-yeniden-baslatilacak"
+    r2 = subprocess.run(base + ["--resume"], cwd=cwd, env=env, capture_output=True,
+                        text=True, timeout=300, errors="replace")
+    assert r2.returncode == 0, r2.stderr[-800:]
+    assert "onceki kosuda tarayici takildi" in r2.stdout
+    res = json.load(open(out, encoding="utf-8"))
+    assert any(d.get("verified") and "/p?" in d.get("url", "") for d in res.get("dom", []))
+
+
+def test_resume_skips_started_but_unfinished_items(tmp_path):
+    from xpars import state as state_mod
+    p = str(tmp_path / "s.jsonl")
+    st = state_mod.State(p)
+    st.mark_taint_start("http://a/x")
+    st.mark_taint_start("http://a/y")
+    st.mark_taint("http://a/y", [])
+    st.mark_confirm_start("k1")
+    st.mark_dompass([{"url": "http://a/z"}], [{"url": "http://a/x", "params": []}])
+    st.close()
+    st2 = state_mod.State(p, resume=True)
+    assert st2.stalled == ["http://a/x", "k1"]
+    assert st2.tainted["http://a/x"] == [] and st2.confirmed["k1"]["verified"] is False
+    assert st2.dompass[0][0]["url"] == "http://a/z"
+    st2.close()
+
+
+@NEEDS_PW
+def test_render_stall_returns_partial_results(srv):
+    sc = scope.Scope(allow=["127.0.0.1"])
+    out = _bounded(lambda: render.render_crawl([srv + "/p?q=1", srv + "/hang?q=1"], sc,
+                                               timeout=8, max_pages=5, stall_limit=10), 150)
+    assert "v" in out, "render bekcisi donan sayfayi kesmedi"
+    assert any("/p2" in u for u in out["v"])
+
+
+@NEEDS_PW
+def test_cli_resume_uses_discovery_cache(srv, tmp_path):
+    import os
+    import subprocess
+    import sys
+    lst = tmp_path / "u.txt"
+    lst.write_text(srv + "/p?q=1\n", encoding="utf-8")
+    state = str(tmp_path / "st.jsonl")
+    env = dict(os.environ)
+    base = [sys.executable, "-m", "xpars", "--urls", str(lst), "--no-waf", "--timeout", "5",
+            "--crawl", "1", "--no-confirm", "--state", state, "-o", str(tmp_path / "o.json")]
+    cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r1 = subprocess.run(base, cwd=cwd, env=env, capture_output=True, text=True,
+                        timeout=300, errors="replace")
+    assert r1.returncode == 0, r1.stderr[-800:]
+    assert os.path.exists(state + ".kesif.json")
+    r2 = subprocess.run(base + ["--resume"], cwd=cwd, env=env, capture_output=True,
+                        text=True, timeout=300, errors="replace")
+    assert r2.returncode == 0, r2.stderr[-800:]
+    assert "kesif onbellekten" in r2.stdout
+    assert "[kesif]" not in r2.stdout

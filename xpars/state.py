@@ -25,6 +25,10 @@ class State:
         self.findings = []
         self.confirmed = {}
         self.tainted = {}
+        self.stalled = []
+        self.dompass = None
+        started_t = set()
+        started_c = set()
         self.lock = threading.Lock()
         if resume and os.path.exists(path):
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -44,6 +48,21 @@ class State:
                         self.confirmed[rec.get("k")] = rec["f"]
                     elif rec.get("t") == "taint" and isinstance(rec.get("l"), list):
                         self.tainted[rec.get("k")] = rec["l"]
+                    elif rec.get("t") == "dompass":
+                        self.dompass = (rec.get("d") or [], rec.get("p") or [])
+                    elif rec.get("t") == "taint-start":
+                        started_t.add(rec.get("k"))
+                    elif rec.get("t") == "confirm-start":
+                        started_c.add(rec.get("k"))
+            for k in started_t:
+                if k not in self.tainted:
+                    self.tainted[k] = []
+                    self.stalled.append(k)
+            for k in started_c:
+                if k not in self.confirmed:
+                    self.confirmed[k] = {"verified": False,
+                                         "verify_skip": "onceki kosuda tarayici takildi"}
+                    self.stalled.append(k)
         mode = "a" if resume else "w"
         self.fh = open(path, mode, encoding="utf-8")
 
@@ -71,6 +90,16 @@ class State:
     def mark_confirm(self, key, fields):
         self.confirmed[key] = fields
         self._write({"t": "confirm", "k": key, "f": fields})
+
+    def mark_dompass(self, dom, pages):
+        self.dompass = (list(dom), list(pages))
+        self._write({"t": "dompass", "d": dom, "p": pages})
+
+    def mark_taint_start(self, key):
+        self._write({"t": "taint-start", "k": key})
+
+    def mark_confirm_start(self, key):
+        self._write({"t": "confirm-start", "k": key})
 
     def mark_taint(self, key, leads):
         self.tainted[key] = leads

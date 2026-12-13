@@ -224,6 +224,9 @@ def build_parser():
     p.add_argument("--confirmed-only", dest="confirmed_only", action="store_true",
                    help="sadece tarayicida dogrulanan bulgulari raporla")
     p.add_argument("--confirm-timeout", dest="confirm_timeout", type=float, default=8.0)
+    p.add_argument("--stall-limit", dest="stall_limit", type=float, default=None,
+                   help="tarayicida bir sayfa bu kadar sn ilerlemezse takildi sayilir "
+                        "(vars. 60); --state ile surec 75 koduyla cikar, --resume atlayarak surer")
     p.add_argument("--no-confirm", dest="no_confirm", action="store_true")
     p.add_argument("--get-burp", dest="get_burp")
     p.add_argument("--post-burp", dest="post_burp")
@@ -302,6 +305,48 @@ def _safe_stdout():
             stream.reconfigure(errors="replace")
         except Exception:
             pass
+
+
+STALL_EXIT_CODE = 75
+
+
+def _stall_exit_fn(st, marker=None):
+    def fn(label):
+        if marker:
+            try:
+                with open(marker, "w", encoding="utf-8") as fh:
+                    fh.write(str(label))
+            except Exception:
+                pass
+        try:
+            import faulthandler
+            d = getattr(runlog.get(), "path", None)
+            if d:
+                with open(os.path.join(d, "takilma-yigini.txt"), "a", encoding="utf-8") as fh:
+                    fh.write("sayfa: %s\n" % label)
+                    fh.flush()
+                    faulthandler.dump_traceback(file=fh, all_threads=True)
+        except Exception:
+            pass
+        try:
+            sys.stderr.write("\n[dogrulama] tarayici takildi (%s); surec %d koduyla cikiyor, "
+                             "--resume ile ayni komut takilan sayfayi atlayarak surer\n"
+                             % (label, STALL_EXIT_CODE))
+            sys.stderr.flush()
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            runlog.stop("takildi-yeniden-baslatilacak")
+        except Exception:
+            pass
+        if st is not None:
+            try:
+                st.close()
+            except Exception:
+                pass
+        os._exit(STALL_EXIT_CODE)
+    return fn
 
 
 def _start_runlog(args, argv, label):
@@ -415,7 +460,26 @@ def _main(argv=None):
                          deny=(args.scope_deny.split(",") if args.scope_deny else None))
     all_endpoints = list(permitted)
     hash_routes = []
-    if args.auto or args.crawl is not None or args.passive:
+    disc_cache = (args.state_path + ".kesif.json") if args.state_path else None
+    render_mark = (args.state_path + ".render-takildi") if args.state_path else None
+    cached = None
+    if disc_cache and args.resume and os.path.exists(disc_cache) and \
+            (args.auto or args.crawl is not None or args.passive):
+        try:
+            import json as _json
+            with open(disc_cache, encoding="utf-8") as fh:
+                cached = _json.load(fh)
+        except Exception:
+            cached = None
+    if cached is not None:
+        full = list(cached.get("full") or [])
+        targets = list(cached.get("targets") or [])
+        all_endpoints = full
+        post_forms = list(cached.get("post_forms") or [])
+        hash_routes = list(cached.get("hash_routes") or [])
+        print("[devam] kesif onbellekten yuklendi: %d uc, %d parametreli hedef, %d POST form"
+              % (len(full), len(targets), len(post_forms)))
+    elif args.auto or args.crawl is not None or args.passive:
         collected = []
         if args.passive:
             if args.passive_sources:
@@ -447,7 +511,9 @@ def _main(argv=None):
                 sys.stderr.write("[uyari] crawl hatasi, tohumlarla devam: %s\n"
                                  % type(exc).__name__)
                 collected += list(permitted)
-        if args.render and render.available():
+        if args.render and render_mark and os.path.exists(render_mark):
+            print("[devam] onceki kosuda render takildi, render atlaniyor")
+        elif args.render and render.available():
             try:
                 n_hosts = max(1, len({refine.host(u) for u in permitted}))
                 rendpoints = render.render_crawl(permitted, sc, mode=mode,
@@ -459,7 +525,10 @@ def _main(argv=None):
                                                               else _crawl_progress),
                                                  user_agent=args.user_agent or http.DEFAULT_UA,
                                                  headers=_header_dict(args.headers),
-                                                 rps=args.rps or stealth["rps"])
+                                                 rps=args.rps or stealth["rps"],
+                                                 stall_limit=args.stall_limit,
+                                                 stall_exit=_stall_exit_fn(
+                                                     None, marker=render_mark))
                 collected += list(rendpoints)
                 print("[render] %d JS-render uc" % len(rendpoints))
             except Exception as exc:
@@ -476,6 +545,15 @@ def _main(argv=None):
         post_forms = _dedup_forms(post_forms)
         print("[kesif] %d ham uc -> %d temiz -> %d parametreli hedef, %d POST form"
               % (len(collected), len(full), len(targets), len(post_forms)))
+        if disc_cache:
+            try:
+                import json as _json
+                with open(disc_cache, "w", encoding="utf-8") as fh:
+                    _json.dump({"full": list(full), "targets": list(targets),
+                                "post_forms": post_forms, "hash_routes": hash_routes},
+                               fh, default=str)
+            except Exception as exc:
+                runlog.get().error("kesif-onbellek", exc)
         if args.endpoints:
             with open(args.endpoints, "w", encoding="utf-8") as f:
                 f.write("\n".join(full))
@@ -770,6 +848,9 @@ def _main(argv=None):
             if args.resume:
                 print("[devam] %d is atlanacak, %d bulgu yuklendi (%s)"
                       % (len(st.done), len(st.findings), args.state_path))
+                for k in st.stalled:
+                    print("[devam] onceki kosuda tarayici takildi, atlaniyor: %s" % k)
+                    runlog.get().event("takildi-atlandi", u=str(k))
         except Exception as exc:
             sys.stderr.write("[uyari] durum dosyasi acilamadi: %s\n" % type(exc).__name__)
             st = None
@@ -909,7 +990,13 @@ def _main(argv=None):
                                done_confirm=(st.confirmed if st is not None else None),
                                on_confirm=(st.mark_confirm if st is not None else None),
                                done_pages=(st.tainted if st is not None else None),
-                               on_page=(st.mark_taint if st is not None else None))
+                               on_page=(st.mark_taint if st is not None else None),
+                               on_page_start=(st.mark_taint_start if st is not None else None),
+                               on_confirm_start=(st.mark_confirm_start if st is not None
+                                                 else None),
+                               stall_limit=args.stall_limit,
+                               stall_exit=_stall_exit_fn(st),
+                               stall_hard=st is not None)
         except Exception as exc:
             sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
                              % type(exc).__name__)
