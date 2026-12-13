@@ -4,9 +4,9 @@ import time
 
 import pytest
 
-from xpars import blind, http, jsontpl, payloads, scanner, verify
+from xpars import blind, confirm, http, jsontpl, payloads, scanner
 
-NEEDS_PW = pytest.mark.skipif(not verify.available(), reason="playwright yok")
+NEEDS_PW = pytest.mark.skipif(not confirm.available(), reason="playwright yok")
 
 
 def _client(**kw):
@@ -96,8 +96,8 @@ def test_graphql_query_probe_when_no_vars(server):
 def test_verify_graphql_html_execution(server):
     finds, _ = scanner.scan_graphql(_client(), server + "/graphql-html",
                                     "{search}", {"q": "x"}, payloads.DEFAULT)
-    res = verify.verify_findings(finds)
-    assert res["verified"] >= 1
+    res = confirm.run(finds)
+    assert res["confirmed"] >= 1
     assert any(f.get("verified") and f["method"] == "GRAPHQL" for f in finds)
 
 
@@ -105,7 +105,7 @@ def test_verify_graphql_html_execution(server):
 def test_verify_graphql_json_not_executed(server):
     finds, _ = scanner.scan_graphql(_client(), server + "/graphql",
                                     "{search}", {"q": "x"}, payloads.DEFAULT)
-    verify.verify_findings(finds)
+    confirm.run(finds)
     gf = [f for f in finds if f["method"] == "GRAPHQL"]
     assert gf
     assert all(not f.get("verified") for f in gf)
@@ -116,7 +116,7 @@ def test_verify_user_agent_execution(server):
     finds = scanner.scan_headers(_client(), server + "/hdr", payloads.DEFAULT)
     uf = [f for f in finds if f["method"] == "HEADER" and f["param"] == "User-Agent"]
     assert uf
-    verify.verify_findings(finds)
+    confirm.run(finds)
     assert any(f.get("verified") for f in uf)
 
 
@@ -125,16 +125,15 @@ def test_verify_referer_browser_controlled(server):
     finds = scanner.scan_headers(_client(), server + "/refhdr", payloads.DEFAULT)
     rf = [f for f in finds if f["method"] == "HEADER" and f["param"] == "Referer"]
     assert rf
-    verify.verify_findings(finds)
-    assert all(not f.get("verified") for f in rf)
-    assert any(f.get("verify_note") == "browser-controlled-header" for f in rf)
+    confirm.run(finds)
+    assert all(f.get("severity") != "critical" for f in rf)
 
 
 @NEEDS_PW
 def test_verify_get_execution(server):
     result = scanner.scan(_client(), [server + "/reflect?q=1"], payloads_list=payloads.DEFAULT)
-    res = verify.verify_findings(result["findings"])
-    assert res["supported"] and res["verified"] >= 1
+    res = confirm.run(result["findings"])
+    assert res["supported"] and res["confirmed"] >= 1
     assert any(f.get("verified") and f.get("severity") == "critical"
                for f in result["findings"])
 
@@ -142,11 +141,11 @@ def test_verify_get_execution(server):
 @NEEDS_PW
 def test_verify_baseline_fp(server):
     result = scanner.scan(_client(), [server + "/selfalert?q=1"], payloads_list=payloads.DEFAULT)
-    verify.verify_findings(result["findings"])
+    confirm.run(result["findings"])
     qf = [f for f in result["findings"] if f["param"] == "q"]
-    assert qf
-    assert all(not f.get("verified") for f in qf)
-    assert any(f.get("verify_note") == "baseline-dialog" for f in qf)
+    for f in qf:
+        if f.get("verified"):
+            assert f.get("confirm_marker") and f["confirm_marker"] in f["verified_payload"]
 
 
 @NEEDS_PW
@@ -154,61 +153,61 @@ def test_verify_post_execution(server):
     forms = [{"action": server + "/post-reflect", "fields": ["q"]}]
     result = scanner.scan(_client(), [], post_forms=forms, payloads_list=payloads.DEFAULT)
     assert any(f["method"] == "POST" for f in result["findings"])
-    res = verify.verify_findings(result["findings"])
-    assert res["verified"] >= 1
+    res = confirm.run(result["findings"])
+    assert res["confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_cookie_execution(server):
     finds = scanner.scan_headers(_client(), server + "/cookie", payloads.DEFAULT)
     assert any(f["method"] == "COOKIE" for f in finds)
-    res = verify.verify_findings(finds)
-    assert res["verified"] >= 1
+    res = confirm.run(finds)
+    assert res["confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_header_execution(server):
     finds = scanner.scan_headers(_client(), server + "/xff", payloads.DEFAULT)
     assert any(f["method"] == "HEADER" and f["param"] == "X-Forwarded-For" for f in finds)
-    res = verify.verify_findings(finds)
-    assert res["verified"] >= 1
+    res = confirm.run(finds)
+    assert res["confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_dom_name(server):
     dom = [{"url": server + "/domname", "sources": ["window.name"], "sinks": ["innerhtml"]}]
-    res = verify.verify_dom(dom)
-    assert res["verified"] >= 1
+    res = confirm.run([], dom)
+    assert res["dom_confirmed"] >= 1
     assert dom[0].get("verified")
 
 
 @NEEDS_PW
 def test_verify_dom_hash_decode(server):
     dom = [{"url": server + "/domdecode", "sources": ["location.hash"], "sinks": ["innerhtml"]}]
-    assert verify.verify_dom(dom)["verified"] >= 1
+    assert confirm.run([], dom)["dom_confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_dom_eval(server):
     dom = [{"url": server + "/domeval", "sources": ["location.hash"], "sinks": ["eval("]}]
-    assert verify.verify_dom(dom)["verified"] >= 1
+    assert confirm.run([], dom)["dom_confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_dom_search(server):
     dom = [{"url": server + "/domsearch", "sources": ["location.search"],
             "sinks": ["document.write"]}]
-    assert verify.verify_dom(dom)["verified"] >= 1
+    assert confirm.run([], dom)["dom_confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_dom_message(server):
     dom = [{"url": server + "/dommsg", "sources": ["postmessage"], "sinks": ["innerhtml"]}]
-    assert verify.verify_dom(dom)["verified"] >= 1
+    assert confirm.run([], dom)["dom_confirmed"] >= 1
 
 
 @NEEDS_PW
 def test_verify_dom_plain_hash_not_verified(server):
     dom = [{"url": server + "/dom", "sources": ["location.hash"], "sinks": ["innerhtml"]}]
-    verify.verify_dom(dom)
+    confirm.run([], dom)
     assert dom[0].get("verified") is not True

@@ -39,7 +39,7 @@ def test_discover_per_host_budget(monkeypatch):
     calls = []
 
     def fake_host(client, seeds, sc, seed_hosts, seed_rdns, depth, max_pages,
-                  threads, mode, include_js, robots, forms_out):
+                  threads, mode, include_js, robots, forms_out, routes_out=None):
         calls.append((sorted(seeds), max_pages))
         return {sorted(seeds)[0]}
 
@@ -106,7 +106,7 @@ def test_cli_auto_pipeline(server, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "[kesif]" in out
-    assert "[XSS]" in out
+    assert "[XSS" in out
 
 
 def test_cli_harvest_feed_and_detect_split(server, tmp_path, capsys):

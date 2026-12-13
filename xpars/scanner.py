@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import concurrent.futures as cf
+import re
 import sys
 import threading
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from . import crlf as crlf_mod
-from . import detect, harvest, params, payloads, refine, waf
+from . import detect, domtaint, harvest, params, payloads, refine, waf
 
 DOM_HASH_SOURCES = ("location.hash", "location.href", "document.url",
                     "document.documenturi")
@@ -59,11 +60,46 @@ def _finding(method, url, param, refs, char_map, working, status, body, mk):
 
 
 ALL_PAYLOAD_CONTEXTS = ("html", "attribute", "attribute_unquoted", "script",
-                        "uri", "rcdata", "style", "comment", "json_reflection")
+                        "uri", "rcdata", "style", "comment", "json_reflection",
+                        "event_handler", "srcdoc")
+
+PARAM_BUDGET = None
+DEFAULT_PARAM_BUDGET = 600
+RECALL_PARAM_BUDGET = 3000
+SPLIT_GROUPS = ("<", ">", "'", '"', "`", "();/{}=&\\")
 
 
-def _raw_breakout(char_map):
-    return any(char_map.get(c, False) for c in "<>\"'`")
+def _raw_breakout(char_map, contexts=()):
+    if any(char_map.get(c, False) for c in "<>\"'"):
+        return True
+    return bool(char_map.get("`", False)) and "script" in (contexts or ())
+
+
+def _block_text(body):
+    low = (body or "")[:4000].lower()
+    return any(m in low for m in waf.STRONG_BLOCK) or any(m in low for m in waf.BLOCK_MARKERS)
+
+
+def _is_block(resp, base_code=None):
+    if resp is None or not waf.blocked(resp):
+        return False
+    code = getattr(resp, "status_code", 0)
+    if base_code is not None and code == base_code and code in (403, 406, 429):
+        try:
+            low = (resp.text or "")[:4000].lower()
+        except Exception:
+            low = ""
+        if not any(m in low for m in waf.STRONG_BLOCK) \
+                and not any(m in low for m in waf.BLOCK_MARKERS):
+            return False
+    return True
+
+
+def _ctype(resp):
+    try:
+        return (resp.headers.get("Content-Type", "") or "").split(";")[0].strip().lower()
+    except Exception:
+        return ""
 
 
 def _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden):
@@ -80,10 +116,14 @@ def _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden):
 
 
 def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
-                    recall=False, broaden=False, prefix="", require_tag=False):
+                    recall=False, broaden=False, prefix="", require_tag=False,
+                    keep=None, budget=None, stats=None, base_code=None):
     working = []
     tried = set()
+    cache = {}
     blocked = 0
+    limit = DEFAULT_PARAM_BUDGET if budget is None else budget
+    sent = 0
     if not payloads_list:
         return working, blocked
     for ctx, p0 in _payload_stream(contexts, payloads_list, char_map, evade,
@@ -92,14 +132,24 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
         if prefix and not p0.startswith(prefix) and ("<" in p0 or '"' in p0 or "'" in p0):
             cands.append(prefix + p0)
         for p in cands:
-            if (ctx, p) in tried:
+            if (ctx, p) in tried or p in working:
                 continue
             tried.add((ctx, p))
-            pr = send(p)
-            if pr is None:
+            if keep is not None and not keep(p, ctx):
                 continue
-            if waf.blocked(pr):
-                blocked += 1
+            if p in cache:
+                pr = cache[p]
+            else:
+                if limit and sent >= limit:
+                    if stats is not None:
+                        stats["budget_exhausted"] = True
+                    return working, blocked
+                pr = send(p)
+                sent += 1
+                cache[p] = pr
+                if _is_block(pr, base_code):
+                    blocked += 1
+            if pr is None or _is_block(pr, base_code):
                 continue
             try:
                 body = pr.text
@@ -110,6 +160,8 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                 working.append(p)
             if len(working) >= 20:
                 return working, blocked
+    if stats is not None:
+        stats["sent"] = sent
     return working, blocked
 
 
@@ -164,14 +216,61 @@ def _reflecting_marker(send, mk, recall=False):
     return None
 
 
+def _split_probe(send, mk, recall=False, base_code=None):
+    end = detect.end_mark(mk)
+    best = None
+    cmap = {c: False for c in detect.PROBE_TAIL}
+    refs_all = []
+    ctype = ""
+    seen_ok = False
+    for grp in SPLIT_GROUPS:
+        r = send(mk + grp + end)
+        if r is None or _is_block(r, base_code):
+            continue
+        try:
+            body = r.text
+        except Exception:
+            continue
+        if not _seen_in(mk, body):
+            continue
+        seen_ok = True
+        ct = r.headers.get("Content-Type", "")
+        ctype = ctype or _ctype(r)
+        sub = detect.align_kinds_for(body, mk, grp)
+        for ch in grp:
+            if sub.get(ch) == "raw":
+                cmap[ch] = True
+        refs = detect.reflections(body, mk, ct, recall=recall)
+        for ref in refs:
+            ref = dict(ref)
+            ref["_body"] = body
+            ref["_status"] = r.status_code
+            refs_all.append(ref)
+    if not seen_ok:
+        return None
+    refs_all.sort(key=lambda x: x["score"], reverse=True)
+    body = refs_all[0]["_body"] if refs_all else ""
+    status = refs_all[0]["_status"] if refs_all else 0
+    refs = [{k: v for k, v in x.items() if not k.startswith("_")} for x in refs_all]
+    return {"mode": "normal", "refs": refs, "char_map": cmap, "marker": mk,
+            "base_code": base_code, "ctype": ctype,
+            "prefix": "", "status": status, "body": body,
+            "contexts": _contexts_from(refs), "case_exact": mk in body,
+            "confirmed_any": any(r["confirmed"] for r in refs), "split": True}
+
+
 def _probe_reflection(send, mk, recall=False, allow_shape=True):
     base = send(mk)
-    if base is None or (waf.blocked(base) and not recall):
+    if base is None:
         return None
     try:
         bbody = base.text
     except Exception:
         return None
+    natural = mk in (bbody or "") and not _block_text(bbody)
+    if waf.blocked(base) and not recall and not natural:
+        return None
+    base_code = getattr(base, "status_code", None) if natural else None
     prefix = ""
     if allow_shape and not _seen_in(mk, bbody):
         alt = _reflecting_marker(send, mk, recall)
@@ -181,6 +280,8 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
             if 0 < pos <= 3 and m[:pos].isalnum():
                 prefix = m[:pos]
             mk, base, bbody = alt
+            base_code = (getattr(base, "status_code", None)
+                         if mk in (bbody or "") and not _block_text(bbody) else None)
 
     def _seen(txt):
         return (mk in txt) or (recall and mk.lower() in txt.lower())
@@ -190,7 +291,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
     reachable = _seen(bbody)
     win = 200 if recall else None
     presp = send(detect.probe_value(mk))
-    waf_on_payload = presp is not None and waf.blocked(presp)
+    waf_on_payload = presp is not None and _is_block(presp, base_code)
     if presp is not None and (not waf_on_payload or recall):
         try:
             body = presp.text
@@ -200,21 +301,35 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True):
         refs = detect.reflections(body, mk, ct, recall=recall)
         cmap = detect.char_survival(body, mk, window=win, ci=True)
         status = presp.status_code
+        mangled = bool(refs) and not any(r["confirmed"] for r in refs) \
+            and detect.char_kinds(body, mk, ci=True) is None
+        if (not refs or mangled) and reachable:
+            sp = _split_probe(send, mk, recall, base_code)
+            if sp is not None and sp["refs"] and (not refs or sp["confirmed_any"]):
+                sp["prefix"] = prefix
+                return sp
         if recall and not refs and reachable:
             body = bbody
             ct = base.headers.get("Content-Type", "")
             refs = detect.reflections(body, mk, ct, recall=True)
             cmap = detect.char_survival(body, mk, window=win, ci=True)
             status = base.status_code
-        return {"mode": "normal", "refs": refs,
+        return {"mode": "normal", "refs": refs, "base_code": base_code,
+                "ctype": _ctype(presp if presp is not None else base),
                 "char_map": cmap, "marker": mk, "prefix": prefix,
                 "status": status, "body": body,
                 "contexts": _contexts_from(refs),
                 "case_exact": mk in body,
                 "confirmed_any": any(r["confirmed"] for r in refs)}
     if reachable:
+        sp = _split_probe(send, mk, recall, base_code)
+        if sp is not None and sp["refs"]:
+            sp["prefix"] = prefix
+            sp["waf_split"] = True
+            return sp
         contexts = list(WAF_EVADE_CONTEXTS)
         return {"mode": "waf", "refs": _synthetic_refs(contexts),
+                "ctype": _ctype(base),
                 "char_map": {c: False for c in detect.PROBE_TAIL}, "marker": mk,
                 "prefix": prefix,
                 "status": getattr(presp, "status_code", base.status_code),
@@ -226,23 +341,51 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
                    recall=False):
     if not pr or pr.get("mode") == "dead":
         return None
-    evade_eff = evade or pr["mode"] == "waf"
-    broaden = (not recall) and pr["mode"] == "normal" and _raw_breakout(pr["char_map"])
+    evade_eff = evade or pr["mode"] == "waf" or bool(pr.get("waf_split"))
+    broaden = (not recall) and pr["mode"] == "normal" \
+        and _raw_breakout(pr["char_map"], pr.get("contexts") or ())
+    pstats = {}
+    keep = None
+    if pr["mode"] == "normal" and not recall:
+        cm = pr["char_map"]
+        has_handler = "event_handler" in (pr.get("contexts") or ())
+
+        has_srcdoc = "srcdoc" in (pr.get("contexts") or ())
+
+        def keep(p, ctx, _cm=cm, _h=has_handler, _s=has_srcdoc):
+            if _h and ctx == "event_handler" and "<" not in p and ">" not in p:
+                return True
+            if _s and ctx == "srcdoc":
+                return True
+            return detect.breaks_survive(p, _cm)
     if pr["refs"]:
         working, blocked = _probe_payloads(client, send, payloads_list, pr["contexts"],
                                            pr["char_map"], evade_eff, recall,
                                            broaden=broaden,
                                            prefix=pr.get("prefix", ""),
-                                           require_tag=pr["mode"] == "waf")
+                                           require_tag=pr["mode"] == "waf",
+                                           keep=keep, stats=pstats,
+                                           base_code=pr.get("base_code"),
+                                           budget=(PARAM_BUDGET if PARAM_BUDGET is not None
+                                                   else (RECALL_PARAM_BUDGET if recall
+                                                         else DEFAULT_PARAM_BUDGET)))
     else:
         working, blocked = [], 0
     if pr["mode"] == "normal":
-        if not recall:
-            working = [p for p in working if detect.breaks_survive(p, pr["char_map"])]
         if not (pr["confirmed_any"] or working or (recall and pr["refs"])):
             return None
         f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                      pr["status"], pr["body"], pr.get("marker", mk))
+        if pstats.get("budget_exhausted"):
+            f["budget_exhausted"] = True
+        if pr.get("ctype"):
+            f["content_type"] = pr["ctype"]
+        if pr.get("split"):
+            f["probe"] = "split"
+        if pr.get("waf_split"):
+            f["waf"] = "payload-blocked"
+            if working:
+                f["how"] = "waf-evaded"
         if not pr.get("case_exact", True) and f["confidence"] == "confirmed":
             f["confidence"] = "reflected"
             f["how"] = "reflected-casefold"
@@ -254,6 +397,8 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
                  pr["status"], pr["body"], pr.get("marker", mk))
     f["waf"] = "payload-blocked"
+    if pr.get("ctype"):
+        f["content_type"] = pr["ctype"]
     if working:
         f["how"] = "waf-evaded"
         f["severity"] = "high"
@@ -509,41 +654,85 @@ def scan_csti(client, url):
     return findings
 
 
-def _dom_pass(client, urls):
+_LIB_JS_RE = re.compile(
+    r"(?:^|/)(?:jquery|jquery-ui|jquery\.min|bootstrap|popper|lodash|underscore|moment|"
+    r"react(?:-dom)?|vue|angular(?:js)?|d3|chart|gtag|analytics|gtm|fbevents|hotjar|"
+    r"recaptcha|polyfill|modernizr|swiper|slick|select2|fontawesome|all\.min)"
+    r"[\w.\-]*\.js(?:$|\?)", re.IGNORECASE)
+_LIB_HOSTS = ("googletagmanager.com", "google-analytics.com", "www.google.com",
+              "www.gstatic.com", "connect.facebook.net", "static.hotjar.com",
+              "cdn.cookielaw.org", "consent.cookiebot.com", "platform.twitter.com",
+              "www.youtube.com", "maps.googleapis.com")
+
+
+def _skip_js(jsurl):
+    parts = refine.safe_split(jsurl)
+    h = (parts.hostname or "").lower()
+    if any(h == x or h.endswith("." + x) for x in _LIB_HOSTS):
+        return True
+    return bool(_LIB_JS_RE.search(parts.path or ""))
+
+
+def _src_flags(text):
+    t = text or ""
+    return ("location.pathname" in t, "document.referrer" in t,
+            tuple(domtaint.mine_origin_hints(t)))
+
+
+def _dom_pass(client, urls, pages_out=None, max_js=12):
     out = []
     seen_pages = set()
-    seen_js = set()
+    seen_js = {}
     for u in urls:
       try:
         parts = refine.safe_split(u)
-        key = (parts.hostname, parts.path)
+        key = (parts.hostname, parts.path, (parts.fragment or "").split("?")[0])
         if key in seen_pages:
             continue
         seen_pages.add(key)
         try:
-            mbody = client.get(u).text
+            mbody = client.get(u.split("#")[0]).text
         except Exception:
             continue
+        names = domtaint.mine_param_names(mbody)
+        flags = _src_flags(mbody)
         hits = detect.dom_findings(mbody)
         if not hits:
             hits = detect.dom_findings_combined(mbody)
         hits = hits + detect.dom_inline_findings(mbody)
         hits = hits + detect.dom_taint_findings(" ; ".join(detect.SCRIPT_RE.findall(mbody)))
-        for src in detect.script_srcs(mbody)[:12]:
+        n_js = 0
+        for src in detect.script_srcs(mbody):
             jsurl = refine.safe_join(u, src)
-            if not jsurl or refine.safe_split(jsurl).hostname != parts.hostname:
+            if not jsurl or not jsurl.startswith("http") or _skip_js(jsurl):
                 continue
+            if n_js >= max_js:
+                break
+            n_js += 1
             if jsurl in seen_js:
-                continue
-            seen_js.add(jsurl)
-            try:
-                js = client.get(jsurl).text
-            except Exception:
-                continue
-            for h in detect.dom_findings_js(js) + detect.dom_taint_findings(js):
-                h = dict(h)
-                h["script"] = jsurl
-                hits.append(h)
+                cached = seen_js[jsurl]
+            else:
+                try:
+                    js = client.get(jsurl).text
+                except Exception:
+                    seen_js[jsurl] = ([], [], (False, False, ()))
+                    continue
+                jh = []
+                for h in detect.dom_findings_js(js) + detect.dom_taint_findings(js):
+                    h = dict(h)
+                    h["script"] = jsurl
+                    jh.append(h)
+                cached = (jh, domtaint.mine_param_names(js), _src_flags(js))
+                seen_js[jsurl] = cached
+            hits.extend(dict(h) for h in cached[0])
+            for n in cached[1]:
+                if n not in names:
+                    names.append(n)
+            flags = (flags[0] or cached[2][0], flags[1] or cached[2][1],
+                     tuple(dict.fromkeys(flags[2] + cached[2][2]))[:4])
+        if pages_out is not None:
+            pages_out.append({"url": u, "params": names[:60], "path_src": flags[0],
+                              "ref_src": flags[1], "origin_hints": list(flags[2])})
         best = {}
         order = []
         for h in hits:
@@ -563,6 +752,7 @@ def _dom_pass(client, urls):
             h["verified"] = False
             h["severity"] = "info"
             h["how"] = h.get("how") or "static-sink-lead"
+            h["params"] = names[:60]
             out.append(h)
       except Exception:
           continue
@@ -779,8 +969,12 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
          crlf=False, stop_on_confirm=False, evade=False, header_scan=False,
          json_forms=None, path_scan=False, multipart=False, json_templates=None,
          csti=False, graphql=None, dom_urls=None, prefilter=True, on_update=None,
-         on_progress=None, do_harvest=False, recall=False):
-    result = {"findings": [], "dom": [], "blind_sent": [], "interrupted": False}
+         on_progress=None, do_harvest=False, recall=False, state=None):
+    result = {"findings": [], "dom": [], "dom_pages": [], "blind_sent": [],
+              "interrupted": False}
+    if state is not None:
+        result["findings"].extend(state.findings)
+        result["resumed_jobs"] = len(state.done)
     _STOP.clear()
     confirmed = set()
     lock = threading.Lock()
@@ -836,6 +1030,9 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
         jobs.append(("JSONT", form))
     if graphql:
         jobs.append(("GQL", graphql))
+    if state is not None:
+        from .state import job_key
+        jobs = [(k, it) for k, it in jobs if job_key(k, it) not in state.done]
     pool = cf.ThreadPoolExecutor(max_workers=max(1, threads))
     futures = {}
     try:
@@ -870,6 +1067,13 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                     stats["worker_error"] += 1
             result["findings"].extend(finds)
             result["blind_sent"].extend(blind_sent)
+            if state is not None and not _STOP.is_set():
+                try:
+                    from .state import job_key
+                    kind, item = futures[fut]
+                    state.mark(job_key(kind, item), finds)
+                except Exception:
+                    pass
             if on_progress is not None:
                 try:
                     on_progress(done, total, len(result["findings"]))
@@ -895,7 +1099,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             pool.shutdown(wait=False)
     if not result["interrupted"]:
         try:
-            result["dom"] = _dom_pass(client, dom_urls if dom_urls is not None else list(urls))
+            result["dom"] = _dom_pass(client, dom_urls if dom_urls is not None else list(urls),
+                                      pages_out=result["dom_pages"])
         except Exception:
             result["dom"] = []
     if do_harvest and not result["interrupted"]:

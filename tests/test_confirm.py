@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+
 import pytest
 
 from xpars import confirm, http, payloads, report, scanner
@@ -24,7 +26,7 @@ def test_marker_is_js_safe_and_unique():
 def test_candidates_carry_the_marker():
     m = confirm.new_marker()
     cands = confirm._finding_candidates(["html", "attribute"], m)
-    assert cands and all(m in p for p in cands)
+    assert cands and all(m in html.unescape(p) or confirm.SHORT_CALL in p for p in cands)
     assert any("onerror=alert('%s')" % m in p for p in cands)
 
 

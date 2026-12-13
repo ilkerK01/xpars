@@ -33,17 +33,11 @@ def _field_value(name, values):
     return "1"
 
 
-def inject(client, get_targets, forms, json_forms=None):
+def inject(client, get_targets, forms, json_forms=None, max_inject=0):
     sent = []
-    for url in get_targets or []:
-        for name in params.injectable(url):
-            for mk, pay in _store_payloads():
-                try:
-                    client.get(params.set_param(url, name, pay))
-                except Exception:
-                    continue
-                sent.append({"marker": mk, "payload": pay, "source_url": url,
-                             "param": name, "source_method": "GET"})
+
+    def full():
+        return bool(max_inject) and len(sent) >= max_inject
     for form in forms or []:
         action = form["action"]
         fields = form["fields"]
@@ -51,6 +45,8 @@ def inject(client, get_targets, forms, json_forms=None):
         multipart = bool(form.get("multipart"))
         for name in fields:
             for mk, pay in _store_payloads():
+                if full():
+                    return sent
                 body = {f: (pay if f == name else _field_value(f, values))
                         for f in fields}
                 try:
@@ -59,12 +55,25 @@ def inject(client, get_targets, forms, json_forms=None):
                     continue
                 sent.append({"marker": mk, "payload": pay, "source_url": action,
                              "param": name, "source_method": "POST"})
+    for url in get_targets or []:
+        for name in params.injectable(url):
+            for mk, pay in _store_payloads():
+                if full():
+                    return sent
+                try:
+                    client.get(params.set_param(url, name, pay))
+                except Exception:
+                    continue
+                sent.append({"marker": mk, "payload": pay, "source_url": url,
+                             "param": name, "source_method": "GET"})
     for form in json_forms or []:
         action = form["action"]
         fields = form["fields"]
         values = form.get("values")
         for name in fields:
             for mk, pay in _store_payloads():
+                if full():
+                    return sent
                 body = {f: (pay if f == name else _field_value(f, values))
                         for f in fields}
                 try:
@@ -120,6 +129,6 @@ def harvest(client, pages, sent, max_pages=200):
     return findings
 
 
-def run(client, get_targets, forms, pages, max_pages=200, json_forms=None):
-    sent = inject(client, get_targets, forms, json_forms=json_forms)
+def run(client, get_targets, forms, pages, max_pages=200, json_forms=None, max_inject=0):
+    sent = inject(client, get_targets, forms, json_forms=json_forms, max_inject=max_inject)
     return harvest(client, pages, sent, max_pages=max_pages), sent

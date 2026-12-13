@@ -10,7 +10,7 @@ def _ascii_lower(s):
     return s.translate(_ASCII_LOWER_MAP)
 
 
-PROBE_TAIL = "<>'\"`();/{}=\\"
+PROBE_TAIL = "<>'\"`();/{}=&\\"
 
 SINKS = ("innerhtml", "outerhtml", "document.write", "insertadjacenthtml",
          "eval(", "settimeout(", "setinterval(", ".html(", "document.writeln",
@@ -40,8 +40,10 @@ PAYLOAD_SCHEME_RE = re.compile(r"javascript:", re.IGNORECASE)
 CONTEXT_SCORE = {
     ("html", True): 100,
     ("script", True): 96,
+    ("event_handler", True): 94,
     ("attribute", True): 92,
     ("attribute_unquoted", True): 88,
+    ("srcdoc", True): 90,
     ("uri", True): 84,
     ("rcdata", False): 70,
     ("style", False): 64,
@@ -50,13 +52,98 @@ CONTEXT_SCORE = {
     ("uri", False): 48,
     ("json_reflection", False): 44,
     ("attribute", False): 40,
+    ("srcdoc", False): 38,
+    ("event_handler", False): 36,
     ("encoded", False): 12,
     ("none", False): 0,
 }
 
 
+def end_mark(marker):
+    core = marker[2:-2] if len(marker) > 4 else marker
+    return "ze" + core[::-1] + "ez"
+
+
 def probe_value(marker):
-    return marker + PROBE_TAIL
+    return marker + PROBE_TAIL + end_mark(marker)
+
+
+_TOKEN_RE = re.compile(
+    r"&(?:amp;)*(?:#[xX][0-9a-fA-F]{1,6}|#[0-9]{1,7}|[A-Za-z][A-Za-z0-9]{1,30});"
+    r"|\\u00[0-9a-fA-F]{2}|\\x[0-9a-fA-F]{2}|\\[\s\S]|%(?:25)*[0-9a-fA-F]{2}|[\s\S]")
+
+
+def _tokens(seg):
+    out = []
+    for m in _TOKEN_RE.finditer(seg):
+        t = m.group(0)
+        if len(t) == 1:
+            out.append((t, "raw"))
+        elif t[0] == "&":
+            core = t
+            while core.lower().startswith("&amp;") and len(core) > 5 and core != "&amp;":
+                core = "&" + core[5:]
+            dec = html.unescape(core)
+            out.append((dec if len(dec) == 1 else t, "entity"))
+        elif t.startswith("\\u") or t.startswith("\\x"):
+            try:
+                out.append((chr(int(t[2:], 16)), "jsesc"))
+            except ValueError:
+                out.append((t, "raw"))
+        elif t[0] == "\\":
+            out.append((t[1], "escaped"))
+        elif t[0] == "%":
+            dec = t
+            while dec.startswith("%25") and len(dec) > 3:
+                dec = "%" + dec[3:]
+            try:
+                out.append((chr(int(dec[1:3], 16)), "url"))
+            except ValueError:
+                out.append((t, "raw"))
+        else:
+            out.append((t, "raw"))
+    return out
+
+
+def align_kinds(seg, tail=None):
+    probe = tail if tail is not None else PROBE_TAIL
+    toks = _tokens(seg)
+    n, m = len(probe), len(toks)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            best = max(dp[i - 1][j], dp[i][j - 1])
+            if toks[j - 1][0] == probe[i - 1]:
+                best = max(best, dp[i - 1][j - 1] + 1)
+            dp[i][j] = best
+    kinds = {c: None for c in probe}
+    i, j = n, m
+    while i > 0 and j > 0:
+        if toks[j - 1][0] == probe[i - 1] and dp[i][j] == dp[i - 1][j - 1] + 1:
+            kinds[probe[i - 1]] = toks[j - 1][1]
+            i -= 1
+            j -= 1
+        elif dp[i - 1][j] >= dp[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    return kinds
+
+
+def reflected_segment(body, idx, marker, low=None):
+    hay = low if low is not None else _ascii_lower(body)
+    start = idx + len(marker)
+    end = hay.find(end_mark(marker).lower(), start, start + 400)
+    if end < 0:
+        return None
+    return body[start:end]
+
+
+def _aligned_at(body, low, idx, marker):
+    seg = reflected_segment(body, idx, marker, low)
+    if seg is None:
+        return None
+    return align_kinds(seg)
 
 
 SPECIAL = (
@@ -139,15 +226,16 @@ def _js_string_quote(s):
             i += 1
             continue
         if c == "/" and i + 1 < n and s[i + 1] == "/":
-            nl = s.find("\n", i)
+            nl = min([k for k in (s.find(ch, i) for ch in "\n\r\u2028\u2029") if k >= 0],
+                     default=-1)
             if nl < 0:
-                return None
+                return "//"
             i = nl + 1
             continue
         if c == "/" and i + 1 < n and s[i + 1] == "*":
             end = s.find("*/", i + 2)
             if end < 0:
-                return None
+                return "/*"
             i = end + 2
             continue
         if c in "\"'`":
@@ -184,12 +272,82 @@ def _js_breaks(tail, quote):
     return False
 
 
+def _attr_state(seg):
+    n = len(seg)
+    i = 1
+    while i < n and not seg[i].isspace() and seg[i] not in "/>":
+        i += 1
+    while i < n:
+        c = seg[i]
+        if c.isspace() or c == "/":
+            i += 1
+            continue
+        j = i
+        while j < n and not seg[j].isspace() and seg[j] not in "=/>":
+            j += 1
+        name = seg[i:j].lower()
+        k = j
+        while k < n and seg[k].isspace():
+            k += 1
+        if k >= n:
+            return name, None, None, False
+        if seg[k] != "=":
+            i = k
+            continue
+        k += 1
+        while k < n and seg[k].isspace():
+            k += 1
+        if k >= n:
+            return name, "", "", True
+        q = seg[k]
+        if q in "\"'":
+            e = seg.find(q, k + 1)
+            if e < 0:
+                return name, q, seg[k + 1:], True
+            i = e + 1
+            continue
+        e = k
+        while e < n and not seg[e].isspace() and seg[e] != ">":
+            e += 1
+        if e >= n:
+            return name, "", seg[k:], True
+        i = e
+    return "", None, None, False
+
+
+def _handler_confirmed(kinds, tail, value_prefix):
+    q = _js_string_quote(value_prefix)
+    if q in JS_COMMENT:
+        return False
+    if kinds is not None:
+        if q is None:
+            return kinds.get("(") == "raw" and kinds.get(")") == "raw"
+        if kinds.get(q) in ("raw", "entity"):
+            return True
+        return kinds.get("&") == "raw"
+    dec = html.unescape(tail)
+    if q is None:
+        return "(" in dec and ")" in dec
+    return _js_breaks(dec, q)
+
+
 def _context_at(body, low, idx, marker, nonhtml_doc):
-    tail = body[idx + len(marker):idx + len(marker) + 12]
-    raw_lt = "<" in tail
-    raw_gt = ">" in tail
-    raw_dq = '"' in tail
-    raw_sq = "'" in tail
+    kinds = _aligned_at(body, low, idx, marker)
+    if kinds is not None:
+        seg = reflected_segment(body, idx, marker, low) or ""
+        tail = seg[:12]
+        raw_lt = kinds.get("<") == "raw"
+        raw_gt = kinds.get(">") == "raw"
+        raw_dq = kinds.get('"') == "raw"
+        raw_sq = kinds.get("'") == "raw"
+        raw_sl = kinds.get("/") == "raw"
+    else:
+        tail = body[idx + len(marker):idx + len(marker) + 12]
+        raw_lt = "<" in tail
+        raw_gt = ">" in tail
+        raw_dq = '"' in tail
+        raw_sq = "'" in tail
+        raw_sl = "/" in tail
     special = _enclosing_special(low, idx)
     if special == "comment":
         return ("comment", False)
@@ -198,36 +356,70 @@ def _context_at(body, low, idx, marker, nonhtml_doc):
     if special == "style":
         return ("style", False)
     if special == "script":
+        ts = low.rfind("<script", 0, idx)
+        te = low.find(">", ts) if ts >= 0 else -1
+        if ts >= 0 and (te < 0 or te >= idx):
+            special = None
+    if special == "script":
         if not _script_executable(low, idx):
             return ("rcdata", False)
         sq = _js_string_quote(body[_script_content_start(low, idx):idx])
+        if sq in JS_COMMENT:
+            return ("script", False)
+        if kinds is not None:
+            closes = raw_lt and raw_sl and raw_gt
+            if sq is not None:
+                return ("script", kinds.get(sq) == "raw" or closes)
+            return ("script", raw_dq or raw_sq or closes
+                    or (kinds.get("(") == "raw" and kinds.get(")") == "raw"))
         if sq is not None:
             return ("script", _js_breaks(tail, sq))
         return ("script", raw_dq or raw_sq)
     pre = body[max(0, idx - 200):idx]
     in_tag = pre.rfind("<") > pre.rfind(">")
     tag_seg = pre[pre.rfind("<"):] if in_tag else ""
-    inside_dq = tag_seg.count('"') % 2 == 1
-    inside_sq = tag_seg.count("'") % 2 == 1
-    attr_name = ""
-    m = re.findall(r"([A-Za-z:-]+)\s*=\s*[\"']?[^\"'=<>]*$", tag_seg)
-    if m:
-        attr_name = m[-1].lower()
-    in_uri_attr = attr_name in URI_ATTRS
+    if in_tag:
+        attr_name, aq, vprefix, in_value = _attr_state(tag_seg)
+    else:
+        attr_name, aq, vprefix, in_value = "", None, None, False
+    inside_dq = aq == '"'
+    inside_sq = aq == "'"
+    in_uri_attr = attr_name in URI_ATTRS and in_value
+    if raw_lt and raw_gt and not nonhtml_doc and not in_tag:
+        return ("html", True)
+    if in_tag and in_value and attr_name.startswith("on") and not nonhtml_doc:
+        if (aq == '"' and raw_dq) or (aq == "'" and raw_sq):
+            return ("event_handler", True)
+        return ("event_handler", _handler_confirmed(kinds, tail, html.unescape(vprefix or "")))
+    if kinds is not None:
+        if inside_dq and raw_dq:
+            return ("attribute", True)
+        if inside_sq and raw_sq:
+            return ("attribute", True)
+    else:
+        if inside_dq and raw_dq and _attr_breaks(tail, '"'):
+            return ("attribute", True)
+        if inside_sq and raw_sq and _attr_breaks(tail, "'"):
+            return ("attribute", True)
+    if in_tag and in_value and attr_name == "srcdoc" and not nonhtml_doc:
+        if kinds is not None:
+            lt_ok = kinds.get("<") in ("raw", "entity") and kinds.get(">") in ("raw", "entity")
+        else:
+            lt_ok = ("<" in tail or "&lt;" in tail.lower())
+        return ("srcdoc", lt_ok)
+    if in_uri_attr and not (vprefix or "").strip():
+        return ("uri", True)
+    if (inside_dq or inside_sq) and in_tag:
+        return ("encoded", False)
+    if in_tag and not inside_dq and not inside_sq and not (raw_lt and raw_gt) \
+            and (aq == "" or not in_value or ATTR_UNQUOTED.search(pre)):
+        return ("attribute_unquoted", True)
     if raw_lt and raw_gt and not nonhtml_doc:
         return ("html", True)
-    if inside_dq and raw_dq and _attr_breaks(tail, '"'):
-        return ("attribute", True)
-    if inside_sq and raw_sq and _attr_breaks(tail, "'"):
-        return ("attribute", True)
-    if in_uri_attr and (inside_dq or inside_sq or in_tag):
-        low_pre = (tag_seg + body[idx:idx + len(marker) + 2]).lower()
-        return ("uri", not (raw_lt or raw_gt))
-    if in_tag and not inside_dq and not inside_sq and ATTR_UNQUOTED.search(pre) \
-            and not (raw_lt and raw_gt):
-        return ("attribute_unquoted", True)
     if raw_lt and raw_gt and nonhtml_doc:
         return ("json_reflection", False)
+    if raw_lt and not nonhtml_doc and not in_tag:
+        return ("html", True)
     return ("encoded", False)
 
 
@@ -299,9 +491,45 @@ _ENTITY = {
 _SURVIVE_WINDOW = 10
 
 
+def char_kinds(body, marker, ci=False):
+    low = _ascii_lower(body)
+    merged = {ch: None for ch in PROBE_TAIL}
+    found = False
+    rank = {"raw": 4, "entity": 3, "escaped": 2, "jsesc": 1, "url": 1}
+    for idx in _all_indices(body, marker, ci=ci):
+        seg = reflected_segment(body, idx, marker, low)
+        if seg is None:
+            continue
+        found = True
+        for ch, k in align_kinds(seg).items():
+            if k and rank.get(k, 0) > rank.get(merged.get(ch), 0):
+                merged[ch] = k
+    return merged if found else None
+
+
+def align_kinds_for(body, marker, tail):
+    low = _ascii_lower(body)
+    out = {c: None for c in tail}
+    rank = {"raw": 4, "entity": 3, "escaped": 2, "jsesc": 1, "url": 1}
+    for idx in _all_indices(body, marker, ci=True):
+        seg = reflected_segment(body, idx, marker, low)
+        if seg is None:
+            continue
+        for ch, k in align_kinds(seg, tail).items():
+            if k and rank.get(k, 0) > rank.get(out.get(ch), 0):
+                out[ch] = k
+    return out
+
+
 def char_survival(body, marker, window=None, ci=False):
-    w = window if window is not None else _SURVIVE_WINDOW
     survived = {ch: False for ch in PROBE_TAIL}
+    if window is None:
+        kinds = char_kinds(body, marker, ci=ci)
+        if kinds is not None:
+            for ch, k in kinds.items():
+                survived[ch] = k == "raw"
+            return survived
+    w = window if window is not None else _SURVIVE_WINDOW
     for idx in _all_indices(body, marker, ci=ci):
         seg = body[idx + len(marker):idx + len(marker) + w]
         for ch in PROBE_TAIL:
@@ -313,7 +541,11 @@ def char_survival(body, marker, window=None, ci=False):
 def breaks_survive(payload, char_map):
     p = payload.strip()
     if "<" in p:
-        return bool(char_map.get("<", False))
+        if not char_map.get("<", False):
+            return False
+        if ">" in p and not char_map.get(">", False):
+            return False
+        return True
     if '"' in p or "'" in p:
         return bool(char_map.get('"', False) or char_map.get("'", False))
     return True
@@ -348,6 +580,10 @@ def _unescaped_quote(body, i, p, q):
     return bs % 2 == 0
 
 
+JS_COMMENT = ("//", "/*")
+_JS_NL = "\n\r\u2028\u2029"
+
+
 def _script_quote_breaks(body, p):
     low = _ascii_lower(body)
     start = 0
@@ -357,6 +593,18 @@ def _script_quote_breaks(body, p):
             return False
         if _enclosing_special(low, i) == "script" and _script_executable(low, i):
             q = _js_string_quote(body[_script_content_start(low, i):i])
+            if q == "//":
+                k = min([j for j in (p.find(ch) for ch in _JS_NL) if j >= 0], default=-1)
+                if k >= 0 and _EXEC_RE.search(p[k:]):
+                    return True
+                start = i + len(p)
+                continue
+            if q == "/*":
+                k = p.find("*/")
+                if k >= 0 and _EXEC_RE.search(p[k:]):
+                    return True
+                start = i + len(p)
+                continue
             if q is None or (q == "`" and "${" in p):
                 return True
             if q in p and _unescaped_quote(body, i, p, q):
@@ -364,10 +612,72 @@ def _script_quote_breaks(body, p):
         start = i + len(p)
 
 
+_ON_ATTR_RE = re.compile(
+    r"""\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+_EXEC_RE = re.compile(_EXEC_TOKENS, re.IGNORECASE)
+
+
+_ENTITY_IN_RE = re.compile(r"&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z]{2,8});")
+
+
+def _handler_lands(body, p):
+    dp = html.unescape(p)
+    if not _EXEC_RE.search(dp) or "<" in dp or ">" in dp:
+        return False
+    for m in _ON_ATTR_RE.finditer(body):
+        raw_val = next((g for g in m.groups() if g is not None), "")
+        val = html.unescape(raw_val)
+        k = val.find(dp)
+        if k < 0:
+            continue
+        q = _js_string_quote(val[:k])
+        if q in JS_COMMENT:
+            continue
+        if q is None:
+            return True
+        j = dp.find(q)
+        if j < 0:
+            continue
+        pos = k + j
+        bs = 0
+        t = pos - 1
+        while t >= 0 and val[t] == "\\":
+            bs += 1
+            t -= 1
+        if bs % 2 == 0:
+            return True
+    return False
+
+
+def _handler_attr_real(body, p, handler_txt):
+    hoff = p.lower().find(handler_txt)
+    if hoff < 0:
+        return False
+    start = 0
+    while True:
+        i = body.find(p, start)
+        if i < 0:
+            return False
+        h = i + hoff
+        lt = body.rfind("<", 0, h)
+        gt = body.rfind(">", 0, h)
+        if lt > gt:
+            seg = body[lt:h]
+            if seg.count('"') % 2 == 0 and seg.count("'") % 2 == 0 \
+                    and (h == 0 or body[h - 1] in " \t\n\r\f/\"'"):
+                return True
+        start = i + 1
+
+
 def payload_lands(body, payload, context=None):
     p = payload.strip()
     if len(p) < 4:
         return False
+    if context == "event_handler":
+        if _handler_lands(body, p):
+            return True
+        if not (p.startswith('"') or p.startswith("'")):
+            return False
     has_tag = bool(TAG_RE.search(p))
     breaks = any(c in p for c in "<>\"'`") if context is None else ("<" in p)
     strict = context in NEEDS_BREAKOUT
@@ -383,14 +693,19 @@ def payload_lands(body, payload, context=None):
             return True
     tag_name, handler_txt, scheme = _payload_signature(p)
     if handler_txt and not tag_name and p in body \
-            and context in ("attribute", "attribute_unquoted", None):
-        rx = re.compile(r"<[^<>]*" + re.escape(handler_txt) + r"\s*=", re.IGNORECASE)
-        if rx.search(body):
+            and context in ("attribute", "attribute_unquoted", "event_handler", None):
+        if _handler_attr_real(body, p, handler_txt):
             return True
     if tag_name and handler_txt and not strict:
         rx = re.compile("<" + re.escape(tag_name) + r"[^<>]*?" + re.escape(handler_txt)
                         + r"\s*=\s*[\"'`]?[^<>]*?" + _EXEC_TOKENS, re.IGNORECASE)
-        if rx.search(body):
+        for mm in rx.finditer(body):
+            if _ENTITY_IN_RE.search(mm.group(0)):
+                continue
+            hp = mm.group(0).lower().find(handler_txt)
+            st = _attr_state(mm.group(0)[:hp]) if hp > 0 else ("", None, None, False)
+            if st[3] and st[1] in ('"', "'"):
+                continue
             return True
     if tag_name and scheme and not strict:
         rx = re.compile("<" + re.escape(tag_name) + r"[^<>\"'&]*javascript:", re.IGNORECASE)
@@ -398,10 +713,30 @@ def payload_lands(body, payload, context=None):
             return True
     if scheme and not tag_name and context in ("uri", None):
         uri = "|".join(re.escape(a) for a in URI_ATTRS)
-        if re.search(r"(?:" + uri + r")\s*=\s*[\"']?\s*" + re.escape(p),
+        rx = re.compile(r"<([a-zA-Z][\w:-]*)[^<>]*?(" + uri + r")\s*=\s*[\"']?\s*"
+                        + re.escape(p), re.IGNORECASE)
+        for mm in rx.finditer(body):
+            if (mm.group(1).lower(), mm.group(2).lower()) not in _JS_URI_DEAD:
+                return True
+    if context in ("uri", None) and p.lower().startswith("data:text/javascript") \
+            and not tag_name:
+        if re.search(r"<script\b[^<>]*?\bsrc\s*=\s*[\"']?\s*" + re.escape(p),
                      body, re.IGNORECASE):
             return True
+    if context == "srcdoc" and tag_name:
+        for mm in _SRCDOC_RE.finditer(body):
+            val = html.unescape(next((g for g in mm.groups() if g is not None), ""))
+            if p in val and payload_lands(val, p, "html"):
+                return True
     return False
+
+
+_JS_URI_DEAD = {("script", "src"), ("img", "src"), ("link", "href"), ("input", "src"),
+                ("video", "src"), ("audio", "src"), ("source", "src"), ("track", "src"),
+                ("video", "poster"), ("blockquote", "cite"), ("q", "cite"),
+                ("img", "longdesc"), ("body", "background"), ("table", "background"),
+                ("td", "background")}
+_SRCDOC_RE = re.compile(r"""\ssrcdoc\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 
 
 def evidence(body, marker, span=50):

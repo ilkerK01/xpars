@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 import requests
 
 MAX_BYTES = 8_000_000
+DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
 def stealth_profile(level):
@@ -55,7 +57,7 @@ class Client:
         self._host_last = {}
         self._rlock = threading.Lock()
         self.session = requests.Session()
-        self.session.headers["User-Agent"] = user_agent or "xpars/0.1"
+        self.session.headers["User-Agent"] = user_agent or DEFAULT_UA
         self.session.verify = verify
         if proxy:
             self.session.proxies.update({"http": proxy, "https": proxy})

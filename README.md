@@ -71,24 +71,51 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
   tetiklenen noktalar için `--blind-wait` ile toplayıcı açık tutulur.
 
 Üst düzey yetenekler:
-- `--verify`: bulunan XSS'leri gerçek headless tarayıcıda (Playwright/Chromium) açıp
-  alert/dialog'un gerçekten tetiklendiğini doğrular. Doğrulanan bulgu `critical` olur
-  ve `execution` damgası alır. Payloadsız sayfa zaten dialog açıyorsa (sayfanın kendi
-  JS'i) bu baz çizgisi olarak işaretlenir ve yanlış pozitif sayılmaz. Playwright kurulu
-  değilse zarifçe atlanır (`pip install playwright && python -m playwright install chromium`).
-  Doğrulama tüm yöntemleri kapsar: GET (query/path), POST (otomatik gönderilen form),
-  POST-JSON ve **GraphQL** (fetch + document.write; GraphQL yalnızca yanıt text/html
-  bağlamındaysa execution doğrulanır, saf JSON yanıt dürüstçe reflected kalır), özel HTTP
-  header, cookie ve **User-Agent** (ayrı tarayıcı context'i ile). **Referer ve Origin**
-  tarayıcı tarafından sanitize edildiği için enjekte edilip tespit edilir ama tarayıcıda
-  execution doğrulanamaz; bu bulgular `browser-controlled-header` notuyla aday kalır.
-  **DOM** adayları kaynak sınıfına göre tetiklenir:
-  `location.hash`/`href` (fragment), `location.search` (query), `window.name` ve `postMessage`;
-  sink JS çalıştırıyorsa (eval/Function) `alert(1)`, markup ise `<img onerror>` denenir.
-  **Stored** bulgular hedef sayfa açılarak doğrulanır. Gerçekten tetiklenen bulgu `critical`
-  olur; tetiklenmeyen aday statik kalır (yanlış pozitif üretmez).
-- `--html rapor.html`: tek dosya, bağımsız HTML rapor (severity rozetleri, WAF/CSP özeti,
-  DOM kaynak/sink tablosu, her bulgu için kopyala-çalıştır `curl` PoC).
+- Tarayıcı doğrulaması (Playwright/Chromium kuruluysa **varsayılan açık**, TTY olmasa da;
+  `--no-confirm` kapatır, `--confirm` zorlar). Her denemede benzersiz bir işaret kullanılır;
+  yalnız o işaretle açılan dialog sayılır (sayfanın kendi `alert`'i bulgu üretmez).
+  - Kendiliğinden tetiklenen yük `critical`; yalnız görünür bir elemanda hover/click/focus
+    ile tetiklenen yük `high` + `trigger=interaction`. Gizli elemanlara sentetik olay
+    gönderilmez.
+  - HEADER/COOKIE bulguları tetiklense de `medium` + not: kurbanın tarayıcısı o değeri
+    göndermez, zincir olmadan çoğu programda geçersizdir.
+  - POST-JSON/GraphQL: yanıt `text/html` değilse sayfaya yazılmaz, doğrulanmaz; doğrulanırsa
+    `high` (sitesiz saldırı için sunucunun text/plain gövdeyi kabul etmesi gerekir).
+    GET yanıtı HTML/XML/SVG değilse (ör. `application/json`) tarayıcıya hiç gönderilmez.
+  - `alert` kelimesi engellenip yanıtlar 403/406/429/503 dönerse aynı yükler `confirm`/`prompt`
+    ile yeniden denenir. Kısaltılan yansımalar için `alert(xqm)` biçimli kısa yükler denenir
+    (işaret `window.xqm` ile sayfaya önceden konur); PoC'ye `alert(1)` biçimi yazılır.
+  - Tarayıcı aşaması `--user-agent`, `-H`, `--cookie` ve `--rps` ayarlarına uyar (her sayfa
+    açılışı hız sınırına sayılır); görsel, medya ve font istekleri kesilir. Etkileşim
+    adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
+  - **Çalışma anı DOM izleme**: her sayfa, kaynaklara (query adları, `#/` rota parametreleri,
+    hash ve hash içi `ad=değer` çiftleri, `window.name`, `postMessage`) ayrı kanarya konarak
+    açılır. `postMessage` yabancı origin, hedef host adını içeren sahte origin'ler ve sayfa
+    betiklerinde `origin.indexOf/includes/startsWith(...)` ile karşılaştırılan adlardan
+    türetilen origin'lerle gönderilir. Betiklerde `location.pathname` ya da
+    `document.referrer` geçen sayfalar ikinci bir geçişte yol sonuna ve saldırgan sayfa
+    referrer'ına kanarya konarak izlenir. Gözlemden sonra sayfadaki görünür elemanlara
+    tıklanır (tıklamayla tetiklenen sink'ler `trigger=interaction`). Gözlem geçişinde
+    `eval` de sarılır. Sayfa kanaryalı URL'ye 4xx dönerse yalnız var olan ve toplanan
+    adlarla yeniden açılır. Aynı sayfada birden fazla HTML sink'i varsa bir kaçış sondası
+    (`<x'"`) ile değeri kaçışlanan akışlar elenir, ham akışlar önce denenir.
+    innerHTML/outerHTML/insertAdjacentHTML/document.write/srcdoc/createContextualFragment/
+    DOMParser/setTimeout-string/Function/setAttribute(on*, href, src)/script.src ve yönlendirme
+    kancalanır. Kanarya bir sink'e ulaşırsa sink türüne uygun yükle (markup, JS kırılımı,
+    `javascript:`) yeniden açılır ve dialog beklenir. Sayfanın `URLSearchParams.get` ile
+    okuduğu adlar da çalışma anında toplanıp ikinci geçişte denenir. Başka hosttan (CDN)
+    yüklenen betikler de kapsanır.
+  - Angular/Vue izi görülen sayfada istemci-taraflı template sondası (`{{7*191}}`) metinde
+    değerlendirilirse çalıştırma yüküyle doğrulanır.
+  - Statik DOM ipuçlarından yalnız çalışma anında karşılanamayanlar (cookie, storage, eval)
+    kaba kuvvetle denenir (`--dom-brute-cap`, varsayılan 30).
+  - `--confirm-wait` (ms, varsayılan 2000): sayfa başına temel bekleme. Sayfa açılışta
+    6 sn'ye kadar bir `setTimeout` kurduysa bekleme o zamanlayıcı bitene kadar uzar
+    (en fazla 4,5 sn ek). `--taint-pages` (host başına, varsayılan 40); sınır yüzünden
+    izlenmeyen sayfa sayısı çıktıda yazılır.
+- `--html rapor.html`: tek dosya, dış kaynak yüklemeyen HTML rapor (severity rozetleri,
+  doğrulanmış DOM XSS sayısı, WAF/CSP özeti, doğrulandı ve PoC sütunlu DOM tablosu, her
+  bulgu için kopyala-çalıştır `curl` PoC).
 - CSP farkındalığı: yanıtın `Content-Security-Policy` başlığı okunur; inline script'i
   engelleyen bir politika varsa bulguya not düşülür (execution için `--verify` ile teyit).
 - Her bulgu hazır bir `curl` PoC ile raporlanır (GET/POST/JSON/header/cookie'ye göre).
@@ -99,7 +126,9 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
 - `--detect [dosya]`: bir bulgu çıktığı an tek satır olarak detect dosyasına eklenir
   (varsayılan `detect.txt`, append + tekilleştirme). JSON/HTML rapor bitmeyi beklerken
   bulgular canlı birikir; uzun taramada ve süreç ölse de bulgu listesi elde kalır.
-- Dayanıklılık: yanıt gövdesi 3 MB'a kadar okunur (OOM koruması), 429'da Retry-After
+  Tarayıcıda doğrulananlar `-confirmed` ekli dosyaya, doğrulandıkları anda taşınır; önceki
+  koşuların satırları korunur.
+- Dayanıklılık: yanıt gövdesi 8 MB'a kadar okunur (OOM koruması), 429'da Retry-After
   ile üstel bekleme, hata yalıtımı, bulgu tekilleştirme, her bulguda severity/how alanı.
 
 Genişletilmiş yetenekler:
@@ -123,7 +152,9 @@ Genişletilmiş yetenekler:
   - `--param-wordlist dosya.txt`: kendi parametre sözlüğün (SecLists gibi).
   - `--discover-chunk N`: başlangıç öbek boyu (GET'te URL uzunluğuna göre otomatik kısılır).
   - `--discover-method GET|POST`: keşif isteğinin yöntemi (POST gövdede dener).
-  - `--discover-endpoints N`: kaç ayrı uçta keşif yapılacağı (yol başına tekilleştirilir).
+  - `--discover-endpoints N`: host başına kaç ayrı uçta keşif yapılacağı (yol başına
+    tekilleştirilir). Sayfanın HTML ve JS'inden çıkarılan parametre adları sözlüğün başına
+    eklenir.
 - `--passive`: pasif URL toplama (Wayback/urlscan/OTX). Ayrı bir bayraktır; `--auto`
   artık yalnızca crawl yapar, pasif için `--passive` eklenir.
   - `--passive-sources wayback,urlscan,otx,crtsh,hackertarget`: kaynak seçimi.
@@ -133,6 +164,19 @@ Genişletilmiş yetenekler:
   PerimeterX, F5, Barracuda, CloudFront, DataDome...). `--no-waf` ile kapatilir.
 - `--stop-on-confirm`: bir host doğrulanınca o host için kalan hedefleri atla (varsayılan
   KAPALI; tam kapsam korunur).
+- `--param-budget N`: parametre başına en fazla payload isteği (varsayılan 600, `--recall`
+  ile 3000; 0 = sınırsız). Bütçe dolarsa bulguya `budget_exhausted` düşer ve kapsam
+  satırında uyarı basılır. Aynı yük farklı bağlamlar için ikinci kez gönderilmez; ham
+  kalmayan karaktere dayanan yük hiç gönderilmez.
+- `--state dosya.jsonl` + `--resume`: biten her iş, bulgu, tarayıcı doğrulama sonucu ve
+  izlenen sayfa anında diske yazılır; yarıda kalan tarama `--resume` ile kaldığı yerden
+  sürer, tarayıcı işi de tekrarlanmaz. Ctrl+C doğrulama aşamasında da o ana kadarki
+  sonuçları yazar ve devam komutunu gösterir.
+- `--render-pages N`: JS-render sınırı host başınadır.
+- `--stored-max N`: stored modda en fazla enjeksiyon (varsayılan 40); önce formlar, sonra
+  GET parametreleri denenir. Form gönderimi hedefte kayıt ya da e-posta oluşturabilir.
+- Varsayılan User-Agent bir masaüstü Chrome dizesidir; programın istediği tanıtıcı için
+  `--user-agent` ya da `-H` kullanılır.
 
 Bayraklar xss0r ile hizalı: `--get`, `--urls`, `--payloads`, `--shuffle`, `--clear`,
 `-t/--threads`, `--delay`, `--timeout`, `--blind`, `-H/--header`, `--cookie`,
@@ -150,8 +194,22 @@ Bayraklar xss0r ile hizalı: `--get`, `--urls`, `--payloads`, `--shuffle`, `--cl
   görünmeyen saldırı yüzeyi de taranır.
 - URL query, yol segmenti, form, düz ve iç içe JSON gövde, multipart, GraphQL
   (`variables`/`query`), header ve cookie noktalarına benzersiz işaretçili prob enjekte
-  eder, tüm yansımaları bulup bağlamı (html, attribute, script, rcdata, style, comment,
-  uri, json, encoded) sınıflandırır.
+  eder, tüm yansımaları bulup bağlamı (html, attribute, event_handler, script, rcdata, style,
+  comment, uri, json, encoded) sınıflandırır. Prob bir bitiş işaretiyle kapanır; yansıyan
+  parça hizalanarak her karakterin ham mı, entity mi, kaçışlı mı geldiği ayrı ayrı
+  belirlenir (uygulamanın kendi `">` karakterleri bizimkiyle karışmaz). Birleşik prob
+  yansımazsa (örneğin `<` görünce sayfa değişiyorsa) karakter grupları ayrı problarla denenir.
+- `onclick="f('GIRDI')"` gibi olay özniteliklerinde entity ile kodlanmış tırnak (`&#39;`)
+  tarayıcıda çözülüp JS dizgisini kırdığı için `event_handler` bağlamı ayrıca denenir.
+- Gizli `<input type=hidden>` içinde tırnak kırılabiliyorsa etkileşimsiz tetiklenen
+  `content-visibility` yükü denenir.
+- `<iframe srcdoc="...">` içindeki yansıma entity ile kodlansa da tarayıcı çözüp HTML olarak
+  işlediği için `srcdoc` bağlamı olarak denenir. `<script src="...">` özniteliği `uri`
+  sayılır ve `data:text/javascript,` yükü denenir (`javascript:` orada çalışmaz).
+- Script içinde `//` ya da `/* */` yorumuna düşen yansıma yalnız satır sonu (`\n`, `\r`,
+  U+2028) ya da `*/` ham geçerse çalışır sayılır; yorum içi tırnak kırılımı bulgu üretmez.
+- Sayfanın kendisi 403 dönüp girdiyi ham yansıtıyorsa (hata sayfası) bu WAF bloğu sayılmaz,
+  bağlam ve payload denemesi sürer.
 - İstemci-taraflı template enjeksiyonunu (`--csti`) aritmetik-degerlendirme sondasıyla
   tespit eder; duz yansimayi CSTI sanmaz (yanlis pozitif uretmez).
 - Kalıcı yüzeylere (`--stored`) enjeksiyon sonrası taranan sayfa korpusunda ham landing

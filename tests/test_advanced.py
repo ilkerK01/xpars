@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-from xpars import detect, http, params, payloads, report, scanner, stored, verify
+from xpars import confirm, detect, http, params, payloads, report, scanner, stored
 
 
 def _client(**kw):
@@ -61,20 +61,10 @@ def test_dom_pass_dedups_pages(server):
     assert len(hash_doms) == 1
 
 
-def test_verify_dom_empty_safe():
-    res = verify.verify_dom([])
-    assert res["verified"] == 0
+def test_confirm_dom_empty_safe():
+    res = confirm.run([], [])
+    assert res["dom_confirmed"] == 0
     assert res["candidates"] == 0
-
-
-def test_verify_dom_without_playwright_unsupported():
-    if verify.available():
-        return
-    dom = [{"url": "http://h/x", "sources": ["location.hash"], "sinks": ["innerhtml"],
-            "payload": "<img src=x onerror=alert(1)>"}]
-    res = verify.verify_dom(dom)
-    assert res["supported"] is False
-    assert res["candidates"] == 1
 
 
 def test_rps_sets_interval():

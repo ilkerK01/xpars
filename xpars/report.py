@@ -50,9 +50,27 @@ def poc(f):
             inj = "curl -gsk " + _q(ex)
         return inj + "  ; sonra ac: " + url
     if method == "POST":
-        return "curl -sk -X POST " + _q(url) + " --data-urlencode " + _q(name + "=" + payload)
+        fields = f.get("form_fields") or [name]
+        vals = f.get("form_values") or {}
+        flag = " -F " if f.get("multipart") else " --data-urlencode "
+        parts = []
+        for fld in fields:
+            v = payload if fld == name else str(vals.get(fld, "1"))
+            parts.append(flag.strip() + " " + _q(fld + "=" + v))
+        if name not in fields:
+            parts.append(flag.strip() + " " + _q(name + "=" + payload))
+        return "curl -sk -X POST " + _q(url) + " " + " ".join(parts)
     if method == "POST-JSON":
-        body = json.dumps({name: payload}, ensure_ascii=False)
+        tpl = f.get("json_template")
+        jp = f.get("json_path")
+        if tpl is not None and jp is not None:
+            from . import jsontpl
+            obj = jsontpl.set_at(tpl, tuple(jp), payload)
+        else:
+            vals = f.get("form_values") or {}
+            obj = {fld: vals.get(fld, "1") for fld in (f.get("form_fields") or [])}
+            obj[name] = payload
+        body = json.dumps(obj, ensure_ascii=False)
         return ("curl -sk -X POST " + _q(url) + " -H 'Content-Type: application/json' -d "
                 + _q(body))
     if method == "GRAPHQL":
@@ -74,7 +92,8 @@ def poc(f):
     if method == "HEADER":
         return "curl -sk " + _q(url) + " -H " + _q(name + ": " + payload)
     if method == "COOKIE":
-        return "curl -sk " + _q(url) + " -H " + _q("Cookie: xpars=" + payload)
+        cname = name.split(":", 1)[1] if name.lower().startswith("cookie:") else (name or "xpars")
+        return "curl -sk " + _q(url) + " -H " + _q("Cookie: " + cname + "=" + payload)
     if method == "CRLF":
         return "curl -gski " + _q(url) + "   (param " + name + ")"
     return "curl -gsk " + _q(url)
@@ -311,28 +330,24 @@ padding:12px 16px;flex:1;min-width:260px;max-width:460px}
 """
 
 
-_CHART_JS = """
-(function(){
-  var el=document.getElementById('xpars-data');
-  if(!el||typeof Chart==='undefined')return;
-  var d;try{d=JSON.parse(el.textContent||'{}');}catch(e){return;}
-  var sev=document.getElementById('sevChart');
-  var ctx=document.getElementById('ctxChart');
-  try{ if(sev) new Chart(sev,{type:'doughnut',
-    data:{labels:['kritik','yuksek','orta','dusuk'],
-      datasets:[{data:d.sev||[],backgroundColor:['#ff4d6d','#ff9f43','#ffd166','#4dabf7']}]},
-    options:{plugins:{legend:{labels:{color:'#9aa3b2'}}}}}); }catch(e){}
-  try{ if(ctx) new Chart(ctx,{type:'bar',
-    data:{labels:d.ctxLabels||[],
-      datasets:[{data:d.ctxValues||[],backgroundColor:'#4dabf7'}]},
-    options:{plugins:{legend:{display:false}},
-      scales:{x:{ticks:{color:'#9aa3b2'}},y:{beginAtZero:true,ticks:{color:'#9aa3b2'}}}}}); }catch(e){}
-})();
-"""
-
-
 def _esc(x):
     return htmllib.escape(str(x if x is not None else ""))
+
+
+def _bars(items):
+    items = [(str(k), int(v or 0)) for k, v in items]
+    top = max([v for _, v in items] + [1])
+    out = []
+    for k, v in items:
+        w = int(round(100.0 * v / top))
+        out.append("<div style='display:flex;align-items:center;gap:8px;margin:4px 0'>"
+                   "<span style='width:110px;font-size:12px'>%s</span>"
+                   "<span style='flex:1;background:var(--line);border-radius:4px;height:12px'>"
+                   "<span style='display:block;width:%d%%;height:12px;border-radius:4px;"
+                   "background:var(--acc,#4a7)'></span></span>"
+                   "<b style='width:28px;text-align:right;font-size:12px'>%d</b></div>"
+                   % (_esc(k), w, v))
+    return "".join(out)
 
 
 def to_html(result, target="scan"):
@@ -369,10 +384,18 @@ def to_html(result, target="scan"):
         waf_rows.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>" % (
             _esc(w.get("host")), _esc(names), "bloklu" if w.get("blocked") else "hayir"))
     dom_rows = []
-    for d in result.get("dom", []):
-        dom_rows.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>" % (
-            _esc(d.get("url")), _esc(", ".join(d.get("sources", []))),
-            _esc(", ".join(d.get("sinks", []))), _esc(d.get("payload"))))
+    doms = sorted(result.get("dom", []), key=lambda d: (not d.get("verified"),
+                                                        d.get("url") or ""))
+    for d in doms:
+        dver = ('<span class="ver">&#10003;</span>' if d.get("verified")
+                else '<span class="muted">hayir</span>')
+        dom_rows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td>"
+                        "<td><code>%s</code></td><td><code>%s</code></td><td>%s</td></tr>" % (
+                            dver, _esc(d.get("url")), _esc(", ".join(d.get("sources", []))),
+                            _esc(", ".join(d.get("sinks", []))), _esc(d.get("payload")),
+                            _esc(d.get("poc") if d.get("verified") else ""),
+                            _esc(d.get("note") or "")))
+    dom_ver = [d for d in result.get("dom", []) if d.get("verified")]
     disc_rows = []
     for d in result.get("discovered", []):
         disc_rows.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>" % (
@@ -392,16 +415,19 @@ def to_html(result, target="scan"):
                      % (counts.get(key, 0), label))
     parts.append("<div class='card'><b>%d</b><span>toplam bulgu</span></div>"
                  % len(findings))
+    parts.append("<div class='card'><b>%d</b><span>dogrulanmis DOM XSS</span></div>"
+                 % len(dom_ver))
     parts.append("</div>")
     parts.append("<div class='toolbar'>"
                  "<button class='btn' onclick='window.print()'>PDF olarak kaydet</button>"
                  "</div>")
     if findings:
+        sev_items = list(zip(("kritik", "yuksek", "orta", "dusuk"), chart_data["sev"]))
+        ctx_items = list(zip(chart_data["ctxLabels"], chart_data["ctxValues"]))
         parts.append("<div class='charts'>"
-                     "<div class='chart-box'><h3>Severite dagilimi</h3>"
-                     "<canvas id='sevChart' height='220'></canvas></div>"
-                     "<div class='chart-box'><h3>Baglam dagilimi</h3>"
-                     "<canvas id='ctxChart' height='220'></canvas></div></div>")
+                     "<div class='chart-box' id='sevChart'><h3>Severite dagilimi</h3>%s</div>"
+                     "<div class='chart-box' id='ctxChart'><h3>Baglam dagilimi</h3>%s</div>"
+                     "</div>" % (_bars(sev_items), _bars(ctx_items)))
     if findings:
         parts.append("<div class='sec'>Bulgular</div>")
         parts.append("<table><tr><th>severity</th><th>method</th><th>url</th>"
@@ -421,7 +447,8 @@ def to_html(result, target="scan"):
                      + "".join(waf_rows) + "</table>")
     if dom_rows:
         parts.append("<div class='sec'>DOM kaynak / sink</div>")
-        parts.append("<table><tr><th>url</th><th>kaynak</th><th>sink</th><th>payload</th></tr>"
+        parts.append("<table><tr><th>dogrulandi</th><th>url</th><th>kaynak</th><th>sink</th>"
+                     "<th>payload</th><th>poc</th><th>not</th></tr>"
                      + "".join(dom_rows) + "</table>")
     if disc_rows:
         parts.append("<div class='sec'>Kesfedilen gizli parametreler</div>")
@@ -447,8 +474,5 @@ def to_html(result, target="scan"):
                      + "".join(cand_rows) + "</table>")
     parts.append("<script type='application/json' id='xpars-data'>%s</script>"
                  % json.dumps(chart_data))
-    parts.append("<script src='https://cdn.jsdelivr.net/npm/chart.js@4.4.1/"
-                 "dist/chart.umd.min.js'></script>")
-    parts.append("<script>%s</script>" % _CHART_JS)
     parts.append("</body></html>")
     return "".join(parts)

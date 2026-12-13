@@ -21,6 +21,9 @@ def test_breaks_survive_tag_needs_raw_lt():
     assert detect.breaks_survive("<svg onload=alert(1)>", empty) is False
     assert detect.breaks_survive("<svg", empty) is False
     live = dict(empty); live["<"] = True
+    assert detect.breaks_survive("<svg onload=alert(1)>", live) is False
+    assert detect.breaks_survive("<svg onload=alert(1)//", live) is True
+    live[">"] = True
     assert detect.breaks_survive("<svg onload=alert(1)>", live) is True
 
 

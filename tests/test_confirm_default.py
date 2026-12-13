@@ -18,9 +18,9 @@ def test_explicit_confirm_forces_on():
     assert cli._confirm_decision(A(verify=True), False, False) is True
 
 
-def test_default_on_only_when_available_and_tty():
+def test_default_on_when_available_even_without_tty():
     assert cli._confirm_decision(A(), True, True) is True
-    assert cli._confirm_decision(A(), True, False) is False
+    assert cli._confirm_decision(A(), True, False) is True
     assert cli._confirm_decision(A(), False, True) is False
 
 

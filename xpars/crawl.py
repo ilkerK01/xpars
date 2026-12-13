@@ -16,7 +16,10 @@ JS_PATH_RE = re.compile(r"""['"](/[A-Za-z0-9_\-./]+(?:\?[^'"\s]*)?)['"]""")
 ABS_URL_RE = re.compile(r"""https?://[^\s'"<>()\\]+""")
 LOC_RE = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>", re.I)
 
-CRAWLABLE_EXT = {"", "html", "htm", "php", "asp", "aspx", "jsp", "do", "action", "cgi"}
+CRAWLABLE_EXT = {"", "html", "htm", "php", "asp", "aspx", "jsp", "do", "action", "cgi",
+                 "cfm", "cfml", "shtml", "xhtml", "pl", "jspx", "phtml", "php3", "php5",
+                 "jhtml", "nsf", "py", "rb"}
+META_REFRESH_RE = re.compile(r"url\s*=\s*['\"]?([^'\";]+)", re.I)
 
 
 class _Parser(HTMLParser):
@@ -31,8 +34,14 @@ class _Parser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         d = dict(attrs)
-        if tag in ("a", "link") and d.get("href"):
+        if tag in ("a", "link", "area") and d.get("href"):
             self.links.append(htmllib.unescape(d["href"]))
+        if tag in ("iframe", "frame") and d.get("src"):
+            self.links.append(htmllib.unescape(d["src"]))
+        if tag == "meta" and (d.get("http-equiv") or "").lower() == "refresh":
+            m = META_REFRESH_RE.search(d.get("content") or "")
+            if m:
+                self.links.append(htmllib.unescape(m.group(1).strip()))
         if tag == "script":
             if d.get("src"):
                 self.scripts.append(htmllib.unescape(d["src"]))
@@ -42,8 +51,15 @@ class _Parser(HTMLParser):
             self._form = {"action": htmllib.unescape(d.get("action", "")),
                           "method": (d.get("method") or "get").lower(),
                           "fields": [], "values": {}}
-        if tag in ("input", "textarea", "select") and self._form is not None and d.get("name"):
-            self._form["fields"].append(d["name"])
+        if tag in ("input", "textarea", "select", "button") and self._form is not None \
+                and d.get("name"):
+            itype = (d.get("type") or "").lower()
+            if tag == "button" and itype not in ("", "submit"):
+                return
+            if itype in ("checkbox", "radio") and d.get("name") in self._form["values"]:
+                return
+            if d["name"] not in self._form["fields"]:
+                self._form["fields"].append(d["name"])
             self._form["values"][d["name"]] = d.get("value", "")
 
     def handle_endtag(self, tag):
@@ -63,7 +79,8 @@ def _form_url(page_url, form):
     if not action:
         return None
     parts = refine.safe_split(action)
-    query = urlencode([(f, "1") for f in form["fields"]])
+    vals = form.get("values") or {}
+    query = urlencode([(f, vals.get(f) or "1") for f in form["fields"]])
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
@@ -146,7 +163,7 @@ def _read_sitemap(client, url, seed_hosts, seed_rdns, mode, scope):
 
 
 def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
-                threads, mode, include_js, robots, forms_out):
+                threads, mode, include_js, robots, forms_out, routes_out=None):
     visited = set()
     endpoints = set()
     frontier = set(seeds)
@@ -190,6 +207,11 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
                 absu = refine.safe_join(url, href)
                 if not absu:
                     continue
+                frag = absu.split("#", 1)[1] if "#" in absu else ""
+                if routes_out is not None and frag.startswith(("/", "!/")) \
+                        and absu.startswith(("http://", "https://")) \
+                        and _in_scope(absu, seed_hosts, seed_rdns, mode, scope):
+                    routes_out.append(absu)
                 absu = absu.split("#")[0]
                 if not absu.startswith(("http://", "https://")):
                     continue
@@ -218,7 +240,7 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
 
 def discover(client, seeds, scope, depth=1, max_pages=60, threads=10,
              mode="strict", include_js=True, robots=True, forms_out=None,
-             on_progress=None):
+             on_progress=None, routes_out=None):
     seeds = [refine.normalize(s) for s in seeds]
     seeds = [s for s in seeds if scope.permitted(s)]
     if not seeds:
@@ -240,7 +262,7 @@ def discover(client, seeds, scope, depth=1, max_pages=60, threads=10,
         try:
             endpoints |= _crawl_host(client, groups[host], scope, seed_hosts, seed_rdns,
                                      depth, max_pages, threads, mode, include_js,
-                                     robots, forms_out)
+                                     robots, forms_out, routes_out)
         except Exception:
             continue
     return sorted(endpoints)

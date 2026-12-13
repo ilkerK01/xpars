@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 from urllib.parse import urlencode
 
 from . import refine
@@ -53,7 +55,8 @@ def _forms(page):
 
 
 def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
-                 per_host=8, forms_out=None, on_progress=None):
+                 per_host=8, forms_out=None, on_progress=None, user_agent=None,
+                 headers=None, rps=0.0):
     if not available():
         return set()
     seeds = [refine.normalize(s) for s in seeds]
@@ -71,7 +74,39 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         return set()
     try:
         browser = pw.chromium.launch(headless=True, args=_LAUNCH_ARGS)
-        ctx = browser.new_context(ignore_https_errors=True)
+        kw = {"ignore_https_errors": True}
+        if user_agent:
+            kw["user_agent"] = user_agent
+        ctx = browser.new_context(**kw)
+        if headers:
+            try:
+                ctx.set_extra_http_headers(dict(headers))
+            except Exception:
+                pass
+        gap = (1.0 / rps) if rps and rps > 0 else 0.0
+        last = [0.0]
+
+        def _paced(route):
+            try:
+                w = gap - (time.monotonic() - last[0])
+                if w > 0:
+                    time.sleep(w)
+                last[0] = time.monotonic()
+            except Exception:
+                pass
+            try:
+                route.fallback()
+            except Exception:
+                try:
+                    route.continue_()
+                except Exception:
+                    pass
+
+        if gap:
+            try:
+                ctx.route("**/*", _paced)
+            except Exception:
+                pass
         ctx.set_default_navigation_timeout(int(timeout * 1000))
         ctx.set_default_timeout(int(timeout * 1000))
         visited = set()

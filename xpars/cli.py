@@ -7,9 +7,9 @@ import sys
 import time
 from urllib.parse import parse_qsl, urlsplit
 
-from . import (blind, burp, confirm, crawl, dirscan, discover as discover_mod,
+from . import (blind, burp, confirm, crawl, dirscan, discover as discover_mod, domtaint,
                http, params as paramlib, passive, payloads, refine, render, report,
-               scanner, scope, session as session_mod, stored, verify, waf)
+               scanner, scope, session as session_mod, state as state_mod, stored, waf)
 
 _GREEN = "\033[92m"
 _RED = "\033[91m"
@@ -160,6 +160,8 @@ def build_parser():
     p.add_argument("--header-scan", dest="header_scan", action="store_true")
     p.add_argument("--fail-on-finding", dest="fail_on_finding", action="store_true")
     p.add_argument("--stored", action="store_true")
+    p.add_argument("--stored-max", dest="stored_max", type=int, default=40,
+                   help="stored modda en fazla enjeksiyon istegi (0 = sinirsiz)")
     p.add_argument("--path-scan", dest="path_scan", action="store_true")
     p.add_argument("--harvest", action="store_true")
     p.add_argument("--rps", type=float, default=0.0)
@@ -194,7 +196,21 @@ def build_parser():
     p.add_argument("--subdomains", action="store_true")
     p.add_argument("--max-pages", dest="max_pages", type=int, default=60)
     p.add_argument("--render", action="store_true")
-    p.add_argument("--render-pages", dest="render_pages", type=int, default=30)
+    p.add_argument("--render-pages", dest="render_pages", type=int, default=30,
+                   help="host basina JS-render sayfa siniri")
+    p.add_argument("--param-budget", dest="param_budget", type=int, default=None,
+                   help="parametre basina en fazla payload istegi (vars. 600, --recall ile "
+                        "sinirsiz; 0 = sinirsiz)")
+    p.add_argument("--confirm-wait", dest="confirm_wait", type=int, default=2000,
+                   help="DOM dogrulamada sayfa basina bekleme (ms)")
+    p.add_argument("--taint-pages", dest="taint_pages", type=int, default=40,
+                   help="host basina calisma aninda DOM izleme sayfa siniri (0 = sinirsiz)")
+    p.add_argument("--dom-brute-cap", dest="dom_brute_cap", type=int, default=30,
+                   help="statik DOM ipuclarindan kaba kuvvetle denenecek en fazla aday")
+    p.add_argument("--state", dest="state_path",
+                   help="tamamlanan isleri ve bulgulari JSONL olarak aninda yaz")
+    p.add_argument("--resume", action="store_true",
+                   help="--state dosyasindan devam et: biten isleri atla")
     p.add_argument("--endpoints", dest="endpoints")
     p.add_argument("--recall", action="store_true",
                    help="hicbir yansimayi kacirma modu: baglam tespiti payload denemesini "
@@ -259,15 +275,33 @@ def _confirm_decision(args, available, is_tty):
         return False
     if args.confirm or args.verify:
         return True
-    return bool(available and is_tty)
+    return bool(available)
 
 
 _INTERRUPTED = False
 
 
+def _header_dict(items):
+    out = {}
+    for hv in items or []:
+        if ":" in hv:
+            hk, hvv = hv.split(":", 1)
+            out[hk.strip()] = hvv.strip()
+    return out
+
+
+def _safe_stdout():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv=None):
     global _INTERRUPTED
     _INTERRUPTED = False
+    _safe_stdout()
     args = build_parser().parse_args(argv)
     if args.clear:
         print("\033[2J\033[H", end="")
@@ -334,6 +368,7 @@ def main(argv=None):
         sc = scope.Scope(allow=allow,
                          deny=(args.scope_deny.split(",") if args.scope_deny else None))
     all_endpoints = list(permitted)
+    hash_routes = []
     if args.auto or args.crawl is not None or args.passive:
         collected = []
         if args.passive:
@@ -359,6 +394,7 @@ def main(argv=None):
                 collected += crawl.discover(client, permitted, sc, depth=depth,
                                             max_pages=args.max_pages, threads=args.threads,
                                             mode=mode, forms_out=post_forms,
+                                            routes_out=hash_routes,
                                             on_progress=(None if args.verbose
                                                          else _crawl_progress))
             except Exception as exc:
@@ -367,12 +403,17 @@ def main(argv=None):
                 collected += list(permitted)
         if args.render and render.available():
             try:
+                n_hosts = max(1, len({refine.host(u) for u in permitted}))
                 rendpoints = render.render_crawl(permitted, sc, mode=mode,
                                                  timeout=args.timeout,
-                                                 max_pages=args.render_pages,
+                                                 max_pages=args.render_pages * n_hosts,
+                                                 per_host=args.render_pages,
                                                  forms_out=post_forms,
                                                  on_progress=(None if args.verbose
-                                                              else _crawl_progress))
+                                                              else _crawl_progress),
+                                                 user_agent=args.user_agent or http.DEFAULT_UA,
+                                                 headers=_header_dict(args.headers),
+                                                 rps=args.rps or stealth["rps"])
                 collected += list(rendpoints)
                 print("[render] %d JS-render uc" % len(rendpoints))
             except Exception as exc:
@@ -463,20 +504,29 @@ def main(argv=None):
         print("[kesif-param] %d parametre adi, yontem %s" % (len(wl), dmethod))
         sample = []
         seen_paths = set()
+        per_host_n = {}
         for u in list(targets) + list(permitted):
             if not sc.permitted(u):
                 continue
             pkey = (refine.host(u), refine.safe_split(u).path)
             if pkey in seen_paths:
                 continue
+            if args.discover_endpoints and per_host_n.get(pkey[0], 0) >= args.discover_endpoints:
+                continue
             seen_paths.add(pkey)
+            per_host_n[pkey[0]] = per_host_n.get(pkey[0], 0) + 1
             sample.append(u)
-            if len(sample) >= args.discover_endpoints:
-                break
         for u in sample:
+            wl_u = wl
+            try:
+                mined = domtaint.mine_param_names(client.get(u).text)
+                if mined:
+                    wl_u = mined + [w for w in wl if w not in set(mined)]
+            except Exception:
+                pass
             try:
                 found = discover_mod.discover(client, u, method=dmethod,
-                                              wordlist=wl, chunk=args.discover_chunk)
+                                              wordlist=wl_u, chunk=args.discover_chunk)
             except Exception:
                 found = []
             if found:
@@ -549,6 +599,11 @@ def main(argv=None):
               "ile dogrulama onerilir")
     if args.auto or args.crawl is not None or args.passive:
         dom_list = list(all_endpoints)
+        seen_routes = set()
+        for r in hash_routes:
+            if r not in seen_routes and sc.permitted(r):
+                seen_routes.add(r)
+                dom_list.append(r)
         if args.header_scan or args.path_scan:
             get_scan_list = list(all_endpoints)
         else:
@@ -594,6 +649,26 @@ def main(argv=None):
             f.get("param", ""), f.get("context", ""),
             f.get("confidence", ""), pay)
 
+    def _detect_key(f):
+        return "%s %s param=%s ctx=%s " % (f.get("method", ""), f.get("url", ""),
+                                            f.get("param", ""), f.get("context", ""))
+
+    def _merge_lines(path, keys, new_lines):
+        old = []
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                old = [ln.rstrip("\n") for ln in fh if ln.strip()]
+        except Exception:
+            old = []
+        keep = [ln for ln in old if not any(k in ln for k in keys)]
+        lines = keep + new_lines
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                if lines:
+                    fh.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
     def _detect_split(findings):
         if not args.detectpath:
             return None
@@ -601,18 +676,10 @@ def main(argv=None):
         conf_path = root + "-confirmed" + (ext or ".txt")
         unv = [f for f in findings if not f.get("verified")]
         ver = [f for f in findings if f.get("verified")]
-        try:
-            with open(args.detectpath, "w", encoding="utf-8") as fh:
-                if unv:
-                    fh.write("\n".join(_detect_line(f, "") for f in unv) + "\n")
-        except Exception:
-            pass
-        if ver:
-            try:
-                with open(conf_path, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(_detect_line(f, "✓ ") for f in ver) + "\n")
-            except Exception:
-                pass
+        keys = [_detect_key(f) for f in findings]
+        _merge_lines(args.detectpath, keys, [_detect_line(f, "") for f in unv])
+        if ver or os.path.exists(conf_path):
+            _merge_lines(conf_path, keys, [_detect_line(f, "\u2713 ") for f in ver])
         return conf_path, len(unv), len(ver)
 
     def _flush_report(res):
@@ -648,6 +715,18 @@ def main(argv=None):
     if args.spray:
         get_scan_list = scanner.spray_order(get_scan_list)
         dom_list = scanner.spray_order(dom_list)
+    scanner.PARAM_BUDGET = (None if args.param_budget is None
+                            else max(0, args.param_budget))
+    st = None
+    if args.state_path:
+        try:
+            st = state_mod.State(args.state_path, resume=args.resume)
+            if args.resume:
+                print("[devam] %d is atlanacak, %d bulgu yuklendi (%s)"
+                      % (len(st.done), len(st.findings), args.state_path))
+        except Exception as exc:
+            sys.stderr.write("[uyari] durum dosyasi acilamadi: %s\n" % type(exc).__name__)
+            st = None
     result = scanner.scan(client, get_scan_list, threads=args.threads,
                           payloads_list=payload_list, blind=args.blind,
                           post_forms=post_forms, crlf=args.crlf,
@@ -658,7 +737,7 @@ def main(argv=None):
                           graphql=graphql, dom_urls=dom_list,
                           prefilter=not args.no_prefilter, on_update=_flush_report,
                           on_progress=(None if args.verbose else _scan_progress),
-                          do_harvest=False, recall=args.recall)
+                          do_harvest=False, recall=args.recall, state=st)
     interrupted = result.get("interrupted")
     if interrupted:
         _INTERRUPTED = True
@@ -675,6 +754,10 @@ def main(argv=None):
         if pb:
             print("[kapsam] UYARI: %d parametrede payload WAF'a takildi, o parametreler "
                   "dogrulanamadi (recall ya da --evade dene)" % pb)
+        be = sum(1 for f in result.get("findings", []) if f.get("budget_exhausted"))
+        if be:
+            print("[kapsam] UYARI: %d parametrede payload butcesi doldu, kalan payloadlar "
+                  "denenmedi (--param-budget 0 = sinirsiz)" % be)
     if args.header_scan and not targets and not interrupted:
         extra = []
         for u in permitted:
@@ -688,8 +771,10 @@ def main(argv=None):
             pages = list(permitted)
         pages = [p for p in pages if sc.permitted(p)]
         get_targets = [t for t in targets if sc.permitted(t)]
+        print("[stored] UYARI: form gonderimi hedefte kayit/e-posta olusturabilir; en fazla "
+              "%s enjeksiyon (--stored-max)" % (args.stored_max or "sinirsiz"))
         sfinds, ssent = stored.run(client, get_targets, post_forms, pages,
-                                   json_forms=json_forms)
+                                   json_forms=json_forms, max_inject=args.stored_max)
         if sfinds:
             result["findings"] = scanner.dedup_findings(result["findings"] + sfinds)
             print("[stored] %d kalici bulgu, %d enjeksiyon, %d sayfa"
@@ -737,23 +822,48 @@ def main(argv=None):
             if refine.host(f.get("url", "")) in csp_hosts:
                 f["csp"] = "blocks-inline"
     do_confirm = _confirm_decision(args, confirm.available(), _isatty())
+
+    def _dom_lines():
+        out = []
+        for d in result.get("dom") or []:
+            if not d.get("verified"):
+                continue
+            out.append({"method": "DOM", "url": d.get("poc") or d.get("url", ""),
+                        "param": ",".join(d.get("sources") or []),
+                        "context": ",".join(d.get("sinks") or []),
+                        "confidence": d.get("how", ""), "severity": d.get("severity", ""),
+                        "payload": d.get("payload", ""), "verified": True})
+        return out
+
+    def _confirm_progress(_x):
+        _flush_report(result)
+        if _x.get("verified"):
+            _detect_split(scanner.dedup_findings(result.get("findings", [])) + _dom_lines())
+
     if do_confirm and not interrupted:
         if not confirm.available():
             print("[dogrulama] Playwright kurulu degil - kesinlik (FP'siz) modu "
                   "atlandi. Kurulum: py -3.11 -m pip install playwright && "
                   "py -3.11 -m playwright install chromium")
-        auth_headers = {}
-        for hv in (args.headers or []):
-            if ":" in hv:
-                hk, hvv = hv.split(":", 1)
-                auth_headers[hk.strip()] = hvv.strip()
+        auth_headers = _header_dict(args.headers)
         if args.cookie:
             auth_headers["Cookie"] = args.cookie
         try:
             csum = confirm.run(result["findings"], result["dom"],
                                timeout=args.confirm_timeout, capture=True,
                                storage_state=session_state,
-                               auth_headers=auth_headers or None)
+                               auth_headers=auth_headers or None,
+                               dom_wait=args.confirm_wait,
+                               pages=result.get("dom_pages"),
+                               taint_per_host=args.taint_pages,
+                               dom_brute_cap=args.dom_brute_cap,
+                               on_progress=_confirm_progress,
+                               user_agent=args.user_agent or http.DEFAULT_UA,
+                               rps=args.rps or stealth["rps"],
+                               done_confirm=(st.confirmed if st is not None else None),
+                               on_confirm=(st.mark_confirm if st is not None else None),
+                               done_pages=(st.tainted if st is not None else None),
+                               on_page=(st.mark_taint if st is not None else None))
         except Exception as exc:
             sys.stderr.write("[uyari] dogrulama hatasi, dogrulanmamis raporlaniyor: %s\n"
                              % type(exc).__name__)
@@ -763,9 +873,19 @@ def main(argv=None):
         result["confirm"] = csum
         if csum.get("supported"):
             print("[dogrulama] %d/%d bulgu, %d/%d DOM adayi tarayicida "
-                  "yurutulerek dogrulandi (FP'siz)"
+                  "yurutulerek dogrulandi; %d sayfa calisma aninda izlendi"
                   % (csum["confirmed"], csum["candidates"],
-                     csum["dom_confirmed"], csum["dom_candidates"]))
+                     csum["dom_confirmed"], csum["dom_candidates"],
+                     csum.get("taint_pages", 0)))
+            if csum.get("taint_pages_skipped"):
+                print("[dogrulama] UYARI: %d sayfa --taint-pages siniri yuzunden "
+                      "izlenmedi (0 = sinirsiz)" % csum["taint_pages_skipped"])
+            if csum.get("taint_hits_skipped"):
+                print("[dogrulama] %d kaynak-sink akisi kacislandigi ya da sinir "
+                      "yuzunden denenmedi" % csum["taint_hits_skipped"])
+            if csum.get("interrupted"):
+                interrupted = True
+                print("[dogrulama] kesildi: o ana kadarki sonuclar yaziliyor")
         if args.confirmed_only:
             if csum.get("supported"):
                 result["findings"] = [f for f in result["findings"] if f.get("verified")]
@@ -773,7 +893,16 @@ def main(argv=None):
             else:
                 print("[dogrulama] UYARI: --confirmed-only istendi ama dogrulama "
                       "calismadi; bulgular DUSURULMEDI, hepsi dogrulanmamis raporlaniyor")
-    split = _detect_split(scanner.dedup_findings(result.get("findings", [])))
+    if st is not None:
+        st.close()
+    if interrupted:
+        if args.state_path:
+            print("[devam] kaldigi yerden surdurmek icin ayni komuta --resume ekle "
+                  "(durum: %s)" % args.state_path)
+        else:
+            print("[devam] kesintiden sonra devam icin bir dahaki taramada "
+                  "--state DOSYA kullan, sonra --resume")
+    split = _detect_split(scanner.dedup_findings(result.get("findings", [])) + _dom_lines())
     if split:
         conf_path, nunv, nver = split
         print("[detect] %d dogrulanmamis -> %s" % (nunv, args.detectpath))

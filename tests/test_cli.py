@@ -10,7 +10,7 @@ def test_full_scan(server, capsys):
     rc = cli.main(["--get", "-u", server + "/reflect?q=1"])
     out = capsys.readouterr().out
     assert rc == 0
-    assert "[XSS]" in out
+    assert "[XSS" in out
 
 
 def test_scope_block(capsys):
@@ -34,8 +34,11 @@ def test_detect_file_written(server, tmp_path):
     rc = cli.main(["-u", server + "/reflect?q=1", "--detect", dp])
     assert rc == 0
     assert os.path.exists(dp)
-    with open(dp, encoding="utf-8") as f:
-        body = f.read()
+    body = ""
+    for path in (dp, dp.replace("detect.txt", "detect-confirmed.txt")):
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                body += f.read()
     assert "param=q" in body
     assert "payload=" in body
 

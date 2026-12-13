@@ -20,7 +20,7 @@ def _result():
 
 def test_html_has_charts_and_print():
     h = report.to_html(_result(), "ex.com")
-    assert "chart.js@4.4.1" in h
+    assert "cdn." not in h and "<script src" not in h
     assert "sevChart" in h and "ctxChart" in h
     assert "window.print()" in h
     assert "xpars-data" in h

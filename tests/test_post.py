@@ -27,7 +27,7 @@ def test_cli_data_post(server, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "POST" in out
-    assert "[XSS]" in out
+    assert "[XSS" in out
 
 
 def test_proxy_configured():
