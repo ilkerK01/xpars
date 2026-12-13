@@ -88,10 +88,11 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
 
         def _paced(route):
             try:
-                w = gap - (time.monotonic() - last[0])
-                if w > 0:
-                    time.sleep(w)
-                last[0] = time.monotonic()
+                if route.request.is_navigation_request():
+                    w = gap - (time.monotonic() - last[0])
+                    if w > 0:
+                        time.sleep(w)
+                    last[0] = time.monotonic()
             except Exception:
                 pass
             try:

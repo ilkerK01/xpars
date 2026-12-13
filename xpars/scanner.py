@@ -739,6 +739,19 @@ def _src_flags(text):
             tuple(domtaint.mine_origin_hints(t)))
 
 
+def _html_like(resp, body):
+    try:
+        ct = (resp.headers.get("Content-Type") or "").lower()
+    except Exception:
+        ct = ""
+    if "html" in ct or "xml" in ct:
+        return True
+    if ct:
+        return False
+    head = (body or "")[:2048].lower()
+    return "<html" in head or "<script" in head or "<!doctype html" in head
+
+
 def _dom_pass(client, urls, pages_out=None, max_js=12):
     out = []
     seen_pages = set()
@@ -751,8 +764,11 @@ def _dom_pass(client, urls, pages_out=None, max_js=12):
             continue
         seen_pages.add(key)
         try:
-            mbody = client.get(u.split("#")[0]).text
+            mresp = client.get(u.split("#")[0])
+            mbody = mresp.text
         except Exception:
+            continue
+        if not _html_like(mresp, mbody):
             continue
         names = domtaint.mine_param_names(mbody)
         flags = _src_flags(mbody)

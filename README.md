@@ -85,9 +85,13 @@ Giriş noktaları (hiçbir yüzey kaçmasın):
   - `alert` kelimesi engellenip yanıtlar 403/406/429/503 dönerse aynı yükler `confirm`/`prompt`
     ile yeniden denenir. Kısaltılan yansımalar için `alert(xqm)` biçimli kısa yükler denenir
     (işaret `window.xqm` ile sayfaya önceden konur); PoC'ye `alert(1)` biçimi yazılır.
-  - Tarayıcı aşaması `--user-agent`, `-H`, `--cookie` ve `--rps` ayarlarına uyar (her sayfa
-    açılışı hız sınırına sayılır); görsel, medya ve font istekleri kesilir. Etkileşim
-    adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
+  - Tarayıcı aşaması `--user-agent`, `-H`, `--cookie` ve `--rps` ayarlarına uyar (hız
+    sınırı sayfa ve çerçeve açılışlarına uygulanır; sayfanın kendi alt istekleri bekletilmez,
+    yoksa sürekli istek atan sayfada kuyruk bitmez); görsel, medya ve font istekleri kesilir.
+    Etkileşim adımı silme, çıkış, ödeme, gönderme gibi yazılı düğmelere tıklamaz.
+  - Bekçi: bir sayfa işi 60 sn (ya da 6 x `--confirm-timeout`) ilerlemezse tarayıcı
+    öldürülür, yenisi açılır ve sıradaki sayfadan devam edilir; olay koşu kaydına
+    `tarayici-takildi` olarak düşer. DOM izleme yalnız HTML yanıtlı sayfalara yapılır.
   - **Çalışma anı DOM izleme**: her sayfa, kaynaklara (query adları, `#/` rota parametreleri,
     hash ve hash içi `ad=değer` çiftleri, `window.name`, `postMessage`) ayrı kanarya konarak
     açılır. `postMessage` yabancı origin, hedef host adını içeren sahte origin'ler ve sayfa
