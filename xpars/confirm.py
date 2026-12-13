@@ -522,9 +522,9 @@ class Engine:
                 runlog.get().error("tarayici-takildi",
                                    RuntimeError("%d sn ilerleme yok" % int(idle)),
                                    sayfa=self._label)
-                _kill_tagged(self._tag)
                 if self.stall_exit and self.stall_hard:
                     self.stall_exit(self._label)
+                _kill_tagged(self._tag)
 
     def _new_page(self):
         if self._tick is not None:
@@ -1494,6 +1494,52 @@ def _kill_tagged(tag):
     except Exception as exc:
         runlog.get().error("tarayici-oldurme", exc)
     return pids
+
+
+def _child_pids():
+    me = os.getpid()
+    pids = []
+    try:
+        if os.name == "nt":
+            ps = ("Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | "
+                  "ForEach-Object { $_.ProcessId }" % me)
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                 capture_output=True, text=True, timeout=60).stdout
+            pids = [int(x) for x in out.split() if x.strip().isdigit() and int(x) != me]
+        else:
+            kids = {}
+            for d in os.listdir("/proc"):
+                if not d.isdigit():
+                    continue
+                try:
+                    with open("/proc/%s/stat" % d) as fh:
+                        ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+                    kids.setdefault(ppid, []).append(int(d))
+                except Exception:
+                    continue
+            todo = list(kids.get(me, []))
+            while todo:
+                pid = todo.pop()
+                pids.append(pid)
+                todo.extend(kids.get(pid, []))
+    except Exception:
+        pass
+    return pids
+
+
+def _kill_pids(pids):
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                import signal
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 class _EngineBox:

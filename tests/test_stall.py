@@ -30,6 +30,8 @@ class H(BaseHTTPRequestHandler):
             b, ct = HANG, "text/html"
         elif self.path.startswith("/style.css"):
             b, ct = b"body{color:red}", "text/css"
+        elif self.path.startswith("/api"):
+            b, ct = b'{"a": "<b>x</b>"}', "text/html"
         else:
             b, ct = POLL, "text/html"
         self.send_response(200)
@@ -84,11 +86,11 @@ def test_stalled_page_is_killed_and_scan_continues(srv):
 
 def test_dom_pass_skips_non_html(srv):
     pages = []
-    scanner._dom_pass(http.Client(timeout=5), [srv + "/style.css?ver=1", srv + "/p?q=1"],
-                      pages_out=pages)
+    scanner._dom_pass(http.Client(timeout=5), [srv + "/style.css?ver=1", srv + "/p?q=1",
+                                               srv + "/api?id=1"], pages_out=pages)
     urls = [p["url"] for p in pages]
     assert srv + "/p?q=1" in urls
-    assert not any("style.css" in u for u in urls)
+    assert not any("style.css" in u or "/api" in u for u in urls)
 
 
 @NEEDS_PW
@@ -97,6 +99,37 @@ def test_render_with_rps_does_not_hang(srv):
     out = _bounded(lambda: render.render_crawl([srv + "/p?q=1"], sc, timeout=8, max_pages=3,
                                                rps=2), 120)
     assert "v" in out, "render rps ile takildi"
+
+
+def _run(cmd, cwd, env):
+    import subprocess
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, errors="replace")
+    out, err = p.communicate(timeout=300)
+    p.stdout, p.stderr = out, err
+    return p
+
+
+def _orphans(pid):
+    import os
+    import subprocess
+    time.sleep(3)
+    if os.name == "nt":
+        ps = ("Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | "
+              "ForEach-Object { $_.Name }" % pid)
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=60).stdout
+        return [x for x in out.split() if x.strip()]
+    found = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open("/proc/%s/stat" % d) as fh:
+                    if int(fh.read().rsplit(")", 1)[1].split()[1]) == pid:
+                        found.append(d)
+            except Exception:
+                pass
+    return found
 
 
 @NEEDS_PW
@@ -116,12 +149,13 @@ def test_cli_exits_75_on_stall_and_resume_skips_stalled_page(srv, tmp_path):
             "--rps", "2", "--stall-limit", "12", "--state", state, "-o", out,
             "--run-dir", root]
     cwd = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    r1 = subprocess.run(base, cwd=cwd, env=env, capture_output=True, text=True,
-                        timeout=300, errors="replace")
+    r1 = _run(base, cwd, env)
     assert r1.returncode == 75, r1.stderr[-800:]
     runs = sorted(os.listdir(root))
     meta = json.load(open(os.path.join(root, runs[0], "calisma.json"), encoding="utf-8"))
     assert meta["durum"] == "takildi-yeniden-baslatilacak"
+    assert os.path.exists(os.path.join(root, runs[0], "takilma-yigini.txt"))
+    assert _orphans(r1.pid) == [], "75 cikisinda cocuk surecler kaldi"
     r2 = subprocess.run(base + ["--resume"], cwd=cwd, env=env, capture_output=True,
                         text=True, timeout=300, errors="replace")
     assert r2.returncode == 0, r2.stderr[-800:]

@@ -765,6 +765,9 @@ def _html_like(resp, body):
         ct = (resp.headers.get("Content-Type") or "").lower()
     except Exception:
         ct = ""
+    first = (body or "").lstrip()[:1]
+    if first in ("{", "["):
+        return False
     if "html" in ct or "xml" in ct:
         return True
     if ct:

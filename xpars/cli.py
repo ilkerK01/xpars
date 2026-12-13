@@ -312,6 +312,7 @@ STALL_EXIT_CODE = 75
 
 def _stall_exit_fn(st, marker=None):
     def fn(label):
+        kids = confirm._child_pids()
         if marker:
             try:
                 with open(marker, "w", encoding="utf-8") as fh:
@@ -345,6 +346,7 @@ def _stall_exit_fn(st, marker=None):
                 st.close()
             except Exception:
                 pass
+        confirm._kill_pids(kids)
         os._exit(STALL_EXIT_CODE)
     return fn
 
