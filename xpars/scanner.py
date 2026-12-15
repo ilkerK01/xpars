@@ -803,9 +803,11 @@ def _html_like(resp, body):
 
 
 def _dom_pass(client, urls, pages_out=None, max_js=12):
+    from .state import dom_key
     out = []
     seen_pages = set()
     seen_js = {}
+    seen_hits = set()
     for u in urls:
       try:
         parts = refine.safe_split(u)
@@ -879,6 +881,11 @@ def _dom_pass(client, urls, pages_out=None, max_js=12):
             h["severity"] = "info"
             h["how"] = h.get("how") or "static-sink-lead"
             h["params"] = names[:60]
+            dk = dom_key(h)
+            if dk is not None:
+                if dk in seen_hits:
+                    continue
+                seen_hits.add(dk)
             out.append(h)
       except Exception:
           continue
@@ -1164,6 +1171,43 @@ def _retry_one(client, u, names, result, stats, state, payloads_list, evade, rec
             pass
 
 
+def _net_up(client, state, failed):
+    bad = {_host(u) for u in failed}
+    seen = set()
+    for k in sorted(state.done):
+        if not str(k).startswith("GET "):
+            continue
+        u = str(k)[4:]
+        h = _host(u)
+        if not h or h in bad or h in seen:
+            continue
+        seen.add(h)
+        try:
+            if client.get(u) is not None:
+                return True
+        except Exception:
+            pass
+        if len(seen) >= 2:
+            break
+    return False
+
+
+def _net_fail_limit(client, state, items, failed, get_ok, stats):
+    from .state import NET_FAIL_MAX, job_key
+    if not get_ok and not _net_up(client, state, failed):
+        runlog.get().event("ag-yok", hedef=len(items))
+        return
+    for item in items:
+        k = job_key("GET", item)
+        try:
+            if state.mark_netfail(k) >= NET_FAIL_MAX:
+                state.mark(k, [])
+                stats["net_given_up"] = stats.get("net_given_up", 0) + 1
+                runlog.get().event("ag-hatasi-birakildi", u=str(item))
+        except Exception:
+            pass
+
+
 def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=None,
          crlf=False, stop_on_confirm=False, evade=False, header_scan=False,
          json_forms=None, path_scan=False, multipart=False, json_templates=None,
@@ -1245,6 +1289,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
         jobs = [(k, it) for k, it in jobs if job_key(k, it) not in state.done]
     pool = cf.ThreadPoolExecutor(max_workers=max(1, threads))
     futures = {}
+    get_ok = 0
+    nf_items = []
     try:
         for kind, item in jobs:
             if kind == "GET":
@@ -1287,8 +1333,12 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                                              _WAF_T.get(refine.host(item)))
                     if not (kind == "GET" and item in net_failed):
                         state.mark(job_key(kind, item), finds)
+                    else:
+                        nf_items.append(item)
                 except Exception:
                     pass
+            if futures[fut][0] == "GET" and futures[fut][1] not in net_failed:
+                get_ok += 1
             if on_progress is not None:
                 try:
                     on_progress(done, total, len(result["findings"]))
@@ -1312,6 +1362,9 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             pool.shutdown(wait=False, cancel_futures=True)
         except TypeError:
             pool.shutdown(wait=False)
+    if state is not None and not result["interrupted"] and not _STOP.is_set() \
+            and hasattr(state, "mark_netfail") and nf_items:
+        _net_fail_limit(client, state, nf_items, net_failed, get_ok, stats)
     if waf_retry_wait is not None and not result["interrupted"] and not _STOP.is_set():
         pending = dict(getattr(state, "waf_retry", None) or {}) if state is not None else {}
         pending.update(blocked_map)

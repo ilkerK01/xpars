@@ -323,6 +323,7 @@ def _safe_stdout():
 
 
 STALL_EXIT_CODE = 75
+REPORT_EVERY = 300.0
 
 
 def _stall_exit_fn(st):
@@ -897,6 +898,11 @@ def _main(argv=None):
             if args.resume:
                 print("[devam] %d is atlanacak, %d bulgu yuklendi (%s)"
                       % (len(st.done), len(st.findings), args.state_path))
+                if st.compacted:
+                    print("[devam] durum dosyasi sikistirildi: %d -> %d DOM ipucu, %.1f -> %.1f MB "
+                          "(eski kopya %s.eski)"
+                          % (st.compacted[0], st.compacted[1], st.compacted[2] / 1e6,
+                             st.compacted[3] / 1e6, args.state_path))
                 for k in st.stalled:
                     if k in st.retry:
                         print("[devam] onceki kosuda tarayici takildi, sonda bir kez yeniden "
@@ -933,6 +939,9 @@ def _main(argv=None):
               % (cov.get("get_targets", 0), cov.get("net_fail", 0),
                  cov.get("http_error", 0), cov.get("waf_blocked", 0),
                  cov.get("worker_error", 0)))
+        if cov.get("net_given_up"):
+            print("[kapsam] %d hedef ag acikken %d ayri kosuda ag hatasi verdi, bir daha "
+                  "denenmeyecek" % (cov["net_given_up"], state_mod.NET_FAIL_MAX))
         if cov.get("waf_retry"):
             print("[kapsam] engelli %d parametre beklemeden sonra yeniden denendi, "
                   "%d hala engelli" % (cov["waf_retry"], cov.get("waf_retry_still", 0)))
@@ -991,7 +1000,10 @@ def _main(argv=None):
                  len(cnd.get("rce", [])), len(cnd.get("sqli", [])),
                  len(cnd.get("xss", [])), len(hv.get("endpoints", []))))
     result["wafs"] = []
-    if args.waf and not interrupted:
+    if args.waf and not interrupted and st is not None and st.wafs is not None:
+        result["wafs"] = [dict(w) for w in st.wafs if isinstance(w, dict)]
+        print("[devam] WAF/CSP yoklamasi onceki kosudan alindi (%d host)" % len(result["wafs"]))
+    elif args.waf and not interrupted:
         seen_hosts = set()
         for u in permitted:
             h = refine.host(u)
@@ -1001,6 +1013,11 @@ def _main(argv=None):
                 result["wafs"].append({"host": h, "detected": fp["wafs"],
                                        "blocked": fp["blocked"],
                                        "csp": fp.get("csp", {})})
+        if st is not None:
+            try:
+                st.mark_wafs(result["wafs"])
+            except Exception:
+                pass
     csp_hosts = {}
     for w in result["wafs"]:
         csp = w.get("csp") or {}
@@ -1024,8 +1041,13 @@ def _main(argv=None):
                         "payload": d.get("payload", ""), "verified": True})
         return out
 
+    last_flush = [time.monotonic()]
+
     def _confirm_progress(_x):
-        _flush_report(result)
+        now = time.monotonic()
+        if _x.get("verified") or now - last_flush[0] >= REPORT_EVERY:
+            last_flush[0] = now
+            _flush_report(result)
         if _x.get("verified"):
             _detect_split(scanner.dedup_findings(result.get("findings", [])) + _dom_lines())
 
