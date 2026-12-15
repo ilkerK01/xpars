@@ -1152,6 +1152,7 @@ def _retry_one(client, u, names, result, stats, state, payloads_list, evade, rec
             runlog.get().event("param", m="GET", u=u, p=name, karar=kind, neden=kind,
                                kod=getattr(resp, "status_code", None), tekrar=True,
                                ozgun_engelli=True)
+            stats.setdefault("waf_blocked_params", []).append({"url": u, "param": name})
     else:
         finds, _ = scan_url(client, u, payloads_list, None, evade, recall,
                             orig_blocked=orig_blocked, only=names, blocked_out=still,
@@ -1192,7 +1193,24 @@ def _net_up(client, state, failed):
     return False
 
 
-def _net_fail_limit(client, state, items, failed, get_ok, stats):
+def _last_chance_get(client, url):
+    old = getattr(client, "timeout", 10.0)
+    try:
+        client.timeout = max(old * 3, 30.0)
+        for _ in range(2):
+            try:
+                r = client.get(url)
+            except Exception:
+                r = None
+            if r is not None:
+                return r
+        return None
+    finally:
+        client.timeout = old
+
+
+def _net_fail_limit(client, state, items, failed, get_ok, stats,
+                    payloads_list=None, evade=False, recall=False):
     from .state import NET_FAIL_MAX, job_key
     if not get_ok and not _net_up(client, state, failed):
         runlog.get().event("ag-yok", hedef=len(items))
@@ -1201,9 +1219,24 @@ def _net_fail_limit(client, state, items, failed, get_ok, stats):
         k = job_key("GET", item)
         try:
             if state.mark_netfail(k) >= NET_FAIL_MAX:
+                reached = _last_chance_get(client, item) is not None
+                if reached and payloads_list is not None:
+                    try:
+                        finds, _ = scan_url(client, item, payloads_list, None,
+                                            evade, recall)
+                    except Exception:
+                        finds = None
+                    if finds is not None:
+                        state.mark(k, finds)
+                        stats.setdefault("_late_finds", []).extend(finds)
+                        runlog.get().event("ag-son-care-tarandi", u=str(item),
+                                           bulgu=len(finds))
+                        continue
                 state.mark(k, [])
                 stats["net_given_up"] = stats.get("net_given_up", 0) + 1
-                runlog.get().event("ag-hatasi-birakildi", u=str(item))
+                stats.setdefault("net_given_up_hosts", []).append(str(item))
+                runlog.get().event("ag-hatasi-birakildi", u=str(item),
+                                   erisildi=reached)
         except Exception:
             pass
 
@@ -1364,7 +1397,11 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
             pool.shutdown(wait=False)
     if state is not None and not result["interrupted"] and not _STOP.is_set() \
             and hasattr(state, "mark_netfail") and nf_items:
-        _net_fail_limit(client, state, nf_items, net_failed, get_ok, stats)
+        _net_fail_limit(client, state, nf_items, net_failed, get_ok, stats,
+                        payloads_list=payloads_list, evade=evade, recall=recall)
+        late = stats.pop("_late_finds", None)
+        if late:
+            result["findings"].extend(late)
     if waf_retry_wait is not None and not result["interrupted"] and not _STOP.is_set():
         pending = dict(getattr(state, "waf_retry", None) or {}) if state is not None else {}
         pending.update(blocked_map)

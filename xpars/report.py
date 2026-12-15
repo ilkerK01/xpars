@@ -123,6 +123,58 @@ def _sorted_findings(result):
                   key=lambda f: SEV_RANK.get(f.get("severity", "high"), 1))
 
 
+_SKIP_MARK = ("takildi", "atlandi", "coktu")
+
+
+def skipped_targets(result):
+    out = []
+    for f in result.get("findings") or []:
+        vs = f.get("verify_skip")
+        if vs and any(m in vs for m in _SKIP_MARK):
+            out.append({"tur": "bulgu", "url": f.get("url"),
+                        "param": f.get("param"), "neden": vs})
+        elif f.get("probe_blocked"):
+            out.append({"tur": "bulgu", "url": f.get("url"),
+                        "param": f.get("param"),
+                        "neden": "payload WAF'a takildi, dogrulanamadi"})
+    for d in result.get("dom") or []:
+        vs = d.get("verify_skip")
+        if vs and any(m in vs for m in _SKIP_MARK):
+            out.append({"tur": "dom", "url": d.get("url"),
+                        "param": ", ".join(d.get("sources") or []), "neden": vs})
+    conf = result.get("confirm") or {}
+    for u in conf.get("stalled_pages") or []:
+        out.append({"tur": "dom-sayfa", "url": u, "param": None,
+                    "neden": "DOM izleme tarayicida takildi, sayfa izlenemedi"})
+    cov = result.get("coverage") or {}
+    for h in cov.get("net_given_up_hosts") or []:
+        out.append({"tur": "host", "url": h, "param": None,
+                    "neden": "ag hatasi, hic taranamadi"})
+    for p in cov.get("waf_blocked_params") or []:
+        out.append({"tur": "param", "url": p.get("url") if isinstance(p, dict) else p,
+                    "param": p.get("param") if isinstance(p, dict) else None,
+                    "neden": "WAF kalici engeli, dogrulanamadi"})
+    seen = set()
+    uniq = []
+    for it in out:
+        key = (it["tur"], it.get("url"), it.get("param"), it["neden"])
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(it)
+    return uniq
+
+
+def skipped_text(items):
+    lines = ["# xpars TARANAMAYAN hedefler",
+             "# liste bos degilse her satir elle incelenir (sessiz atlama yok)", ""]
+    for it in items:
+        p = (" param=%s" % it["param"]) if it.get("param") else ""
+        lines.append("[%s] %s%s -> %s"
+                     % (it["tur"], it.get("url") or "", p, it["neden"]))
+    return "\n".join(lines) + "\n"
+
+
 def _tty():
     try:
         return bool(sys.stdout.isatty())
@@ -352,6 +404,7 @@ def _bars(items):
 
 def to_html(result, target="scan"):
     findings = _sorted_findings(result)
+    skipped = skipped_targets(result)
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     for f in findings:
         counts[f.get("severity", "high")] = counts.get(f.get("severity", "high"), 0) + 1
@@ -417,7 +470,26 @@ def to_html(result, target="scan"):
                  % len(findings))
     parts.append("<div class='card'><b>%d</b><span>dogrulanmis DOM XSS</span></div>"
                  % len(dom_ver))
+    if skipped:
+        parts.append("<div class='card' style='border-color:#c0392b'>"
+                     "<b style='color:#c0392b'>%d</b><span>TARANAMAYAN</span></div>"
+                     % len(skipped))
     parts.append("</div>")
+    if skipped:
+        srows = []
+        for it in skipped:
+            p = _esc(it["param"]) if it.get("param") else ""
+            srows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td>"
+                         "<td>%s</td></tr>"
+                         % (_esc(it["tur"]), _esc(it.get("url") or ""), p,
+                            _esc(it["neden"])))
+        parts.append("<div class='sec' style='color:#c0392b'>"
+                     "Taranamayan / dogrulanamayan hedefler (elle incele)</div>")
+        parts.append("<p class='sub'>Bu satirlar sessizce atlanmadi: tarayici takilmasi, "
+                     "ag hatasi ya da WAF yuzunden otomatik dogrulanamadi. Her biri elle "
+                     "kontrol edilmeli.</p>")
+        parts.append("<table><tr><th>tur</th><th>url</th><th>param</th>"
+                     "<th>neden</th></tr>" + "".join(srows) + "</table>")
     parts.append("<div class='toolbar'>"
                  "<button class='btn' onclick='window.print()'>PDF olarak kaydet</button>"
                  "</div>")

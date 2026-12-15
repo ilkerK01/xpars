@@ -1180,6 +1180,29 @@ def _main(argv=None):
             print("[html] %s" % args.html_output)
         except Exception as exc:
             sys.stderr.write("[uyari] html yazilamadi: %s\n" % type(exc).__name__)
+    skipped = report.skipped_targets(result)
+    if skipped:
+        import os as _os
+        base = args.output or args.html_output
+        if base:
+            root = _os.path.splitext(base)[0]
+            skip_path = root + "_TARANMADI.txt"
+        else:
+            skip_path = "xpars_TARANMADI.txt"
+        n_host = sum(1 for s in skipped if s["tur"] == "host")
+        n_dom = sum(1 for s in skipped if s["tur"] == "dom")
+        n_bul = sum(1 for s in skipped if s["tur"] == "bulgu")
+        n_par = sum(1 for s in skipped if s["tur"] == "param")
+        print("[TARANMADI] UYARI: %d hedef otomatik taranamadi/dogrulanamadi "
+              "(%d host, %d bulgu, %d DOM, %d param) - SESSIZCE ATLANMADI, elle incele"
+              % (len(skipped), n_host, n_bul, n_dom, n_par))
+        try:
+            with open(skip_path, "w", encoding="utf-8") as f:
+                f.write(report.skipped_text(skipped))
+            print("[TARANMADI] liste -> %s" % skip_path)
+        except Exception as exc:
+            sys.stderr.write("[uyari] TARANMADI listesi yazilamadi: %s\n"
+                             % type(exc).__name__)
     if aborted and args.state_path:
         return STALL_EXIT_CODE
     if confirm_broken:

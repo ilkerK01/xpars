@@ -1805,6 +1805,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
         "taint_pages": len(taint_pages), "taint_hits": 0,
         "taint_pages_skipped": max(0, n_pages - len(taint_pages)),
         "taint_hits_skipped": 0, "resumed": 0, "retried": 0, "retry_ok": 0,
+        "stalled_pages": [],
     }
     if not summary["supported"]:
         return summary
@@ -1972,11 +1973,17 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                 summary["resumed"] += 1
                 if u in retry:
                     again.append(("t", pg, u))
+                    sk = _key_url(u)
+                    if sk not in summary["stalled_pages"]:
+                        summary["stalled_pages"].append(sk)
             else:
                 leads, killed = taint_one(pg, on_page_start)
                 if killed:
                     hung.add(u.split("#")[0])
                     again.append(("t", pg, u))
+                    sk = _key_url(u)
+                    if sk not in summary["stalled_pages"]:
+                        summary["stalled_pages"].append(sk)
             add_leads(leads)
         brute = []
         for d in static_new:
@@ -2029,6 +2036,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                 leads, killed = taint_one(obj, on_retry_start)
                 if not killed:
                     add_leads(leads)
+                    if u in summary["stalled_pages"]:
+                        summary["stalled_pages"].remove(u)
             else:
                 killed = static_one(obj, k, on_retry_start)
             if killed:
