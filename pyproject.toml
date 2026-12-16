@@ -1,6 +1,6 @@
 [project]
 name = "xpars"
-version = "0.1.0"
+version = "0.2.0"
 description = "Clean-room reflected/DOM XSS tarayici (xss0r davranisindan turetildi)"
 requires-python = ">=3.10"
 dependencies = ["requests>=2.28"]

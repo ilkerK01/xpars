@@ -80,7 +80,7 @@ def banner():
         lines.append("   " + _colorize(row))
     lines.append("")
     lines.append("   " + _GREEN + "xpars" + _RESET + _DIM
-                 + "  reflected / DOM XSS tarayici  v0.1.0" + _RESET)
+                 + "  reflected / DOM XSS tarayici  v0.2.0" + _RESET)
     lines.append("   " + _RED + "yalnizca sahip oldugun ya da yetkili hedeflerde kullan"
                  + _RESET)
     lines.append("")
@@ -88,7 +88,7 @@ def banner():
         sys.stderr.write("\n".join(lines) + "\n")
     except Exception:
         try:
-            sys.stderr.write("\n   XPARS  reflected / DOM XSS tarayici  v0.1.0\n"
+            sys.stderr.write("\n   XPARS  reflected / DOM XSS tarayici  v0.2.0\n"
                              "   yalnizca yetkili hedeflerde kullan\n\n")
         except Exception:
             pass
@@ -183,7 +183,16 @@ def build_parser():
     p.add_argument("--graphql-vars", dest="graphql_vars")
     p.add_argument("--csti", action="store_true")
     p.add_argument("--brute-params", dest="brute_params", action="store_true")
-    p.add_argument("--discover", action="store_true")
+    p.add_argument("--hpp", dest="hpp", action="store_true",
+                   help="reflected bulunamayan parametreyi HTTP parametre kirliligi "
+                        "(ayni ad iki kez) ile de dene: WAF/backend ayrismasi farkli ise yakalar")
+    p.add_argument("--thorough", dest="thorough", action="store_true",
+                   help="hicbir vektor kacmasin: path-scan + header-scan + cookie + csti + "
+                        "crlf + hpp + gizli parametre kesfini birlikte acar (daha cok istek)")
+    p.add_argument("--discover", dest="discover", action="store_true", default=True,
+                   help="gizli parametre kesfi (VARSAYILAN ACIK; kapatmak icin --no-discover)")
+    p.add_argument("--no-discover", dest="discover", action="store_false",
+                   help="gizli parametre kesfini kapat (hassas/dusuk-yogunluk hedefte)")
     p.add_argument("--discover-full", dest="discover_full", action="store_true")
     p.add_argument("--param-wordlist", dest="param_wordlist")
     p.add_argument("--discover-chunk", dest="discover_chunk", type=int, default=None)
@@ -406,6 +415,13 @@ def _main(argv=None):
     _INTERRUPTED = False
     _safe_stdout()
     args = build_parser().parse_args(argv)
+    if args.thorough:
+        args.path_scan = True
+        args.header_scan = True
+        args.csti = True
+        args.crlf = True
+        args.hpp = True
+        args.discover = True
     memguard.LIMIT = max(0.0, min(args.mem_limit, 100.0)) / 100.0
     if args.clear:
         print("\033[2J\033[H", end="")
@@ -662,56 +678,94 @@ def _main(argv=None):
             targets = list(targets) + bruted
             print("[brute] %d param-adayi uc eklendi" % len(bruted))
     discovered = []
+    disc_param_cache = (args.state_path + ".discover.json") if args.state_path else None
+    if not args.resume and disc_param_cache and os.path.exists(disc_param_cache):
+        try:
+            os.remove(disc_param_cache)
+        except OSError:
+            pass
     if args.discover:
-        if args.param_wordlist:
-            wl = discover_mod.load_wordlist(args.param_wordlist)
-        elif args.discover_full:
-            wl = discover_mod.bundled()
-        else:
-            wl = discover_mod.DEFAULT_PARAMS
-        dmethod = "POST" if (args.discover_method or "").upper() == "POST" else "GET"
-        print("[kesif-param] %d parametre adi, yontem %s" % (len(wl), dmethod))
-        sample = []
-        seen_paths = set()
-        per_host_n = {}
-        for u in list(targets) + list(permitted):
-            if not sc.permitted(u):
-                continue
-            pkey = (refine.host(u), refine.safe_split(u).path)
-            if pkey in seen_paths:
-                continue
-            if args.discover_endpoints and per_host_n.get(pkey[0], 0) >= args.discover_endpoints:
-                continue
-            seen_paths.add(pkey)
-            per_host_n[pkey[0]] = per_host_n.get(pkey[0], 0) + 1
-            sample.append(u)
-        for u in sample:
-            wl_u = wl
+        import json as _jsond
+        loaded = False
+        if disc_param_cache and args.resume and os.path.exists(disc_param_cache):
             try:
-                mined = domtaint.mine_param_names(client.get(u).text)
-                if mined:
-                    wl_u = mined + [w for w in wl if w not in set(mined)]
+                with open(disc_param_cache, encoding="utf-8") as _fh:
+                    _dc = _jsond.load(_fh)
+                discovered = _dc.get("discovered") or []
+                for _u in _dc.get("added_targets") or []:
+                    if _u not in targets:
+                        targets = list(targets) + [_u]
+                _ap = _dc.get("added_posts") or []
+                if _ap:
+                    post_forms += _ap
+                    post_forms = _dedup_forms(post_forms)
+                loaded = True
+                print("[devam] gizli parametre kesfi onbellekten: %d uc" % len(discovered))
             except Exception:
-                pass
-            try:
-                found = discover_mod.discover(client, u, method=dmethod,
-                                              wordlist=wl_u, chunk=args.discover_chunk)
-            except Exception:
-                found = []
-            if found:
-                discovered.append({"url": u, "method": dmethod, "params": found})
-                print("[kesif-param] %s -> %d gizli parametre: %s"
-                      % (u, len(found), ", ".join(found)))
-                if dmethod == "POST":
-                    post_forms.append({"action": u, "fields": found})
-                else:
-                    newu = u
-                    for name in found:
-                        newu = paramlib.add_param(newu, name, "1")
-                    targets = list(targets) + [newu]
-        if not discovered:
-            print("[kesif-param] gizli parametre bulunamadi")
-        post_forms = _dedup_forms(post_forms)
+                loaded = False
+        if not loaded:
+            if args.param_wordlist:
+                wl = discover_mod.load_wordlist(args.param_wordlist)
+            elif args.discover_full:
+                wl = discover_mod.bundled()
+            else:
+                wl = discover_mod.DEFAULT_PARAMS
+            dmethod = "POST" if (args.discover_method or "").upper() == "POST" else "GET"
+            print("[kesif-param] %d parametre adi, yontem %s" % (len(wl), dmethod))
+            sample = []
+            seen_paths = set()
+            per_host_n = {}
+            for u in list(targets) + list(permitted):
+                if not sc.permitted(u):
+                    continue
+                pkey = (refine.host(u), refine.safe_split(u).path)
+                if pkey in seen_paths:
+                    continue
+                if args.discover_endpoints and per_host_n.get(pkey[0], 0) >= args.discover_endpoints:
+                    continue
+                seen_paths.add(pkey)
+                per_host_n[pkey[0]] = per_host_n.get(pkey[0], 0) + 1
+                sample.append(u)
+            added_targets = []
+            added_posts = []
+            for u in sample:
+                wl_u = wl
+                try:
+                    mined = domtaint.mine_param_names(client.get(u).text)
+                    if mined:
+                        wl_u = mined + [w for w in wl if w not in set(mined)]
+                except Exception:
+                    pass
+                try:
+                    found = discover_mod.discover(client, u, method=dmethod,
+                                                  wordlist=wl_u, chunk=args.discover_chunk)
+                except Exception:
+                    found = []
+                if found:
+                    discovered.append({"url": u, "method": dmethod, "params": found})
+                    print("[kesif-param] %s -> %d gizli parametre: %s"
+                          % (u, len(found), ", ".join(found)))
+                    if dmethod == "POST":
+                        pf = {"action": u, "fields": found}
+                        post_forms.append(pf)
+                        added_posts.append(pf)
+                    else:
+                        newu = u
+                        for name in found:
+                            newu = paramlib.add_param(newu, name, "1")
+                        targets = list(targets) + [newu]
+                        added_targets.append(newu)
+            if not discovered:
+                print("[kesif-param] gizli parametre bulunamadi")
+            post_forms = _dedup_forms(post_forms)
+            if disc_param_cache:
+                try:
+                    with open(disc_param_cache, "w", encoding="utf-8") as _fh:
+                        _jsond.dump({"discovered": discovered,
+                                     "added_targets": added_targets,
+                                     "added_posts": added_posts}, _fh)
+                except Exception:
+                    pass
     if args.get_burp:
         bg = burp.load_folder(args.get_burp, only_method="GET")
         added = [t["url"] for t in bg if t["kind"] == "get" and sc.permitted(t["url"])]
@@ -926,7 +980,8 @@ def _main(argv=None):
                           on_progress=(None if args.verbose else _scan_progress),
                           do_harvest=False, recall=args.recall, state=st,
                           waf_retry_wait=(None if args.waf_retry_wait < 0
-                                          else args.waf_retry_wait))
+                                          else args.waf_retry_wait),
+                          hpp=args.hpp)
     interrupted = result.get("interrupted")
     aborted = False
     confirm_broken = False
@@ -1126,6 +1181,11 @@ def _main(argv=None):
                 aborted = True
                 print("[dogrulama] DURDU (%s): bitmeyen sayfalar isaretlenmedi, --resume "
                       "ile yeniden taranir" % csum["aborted"])
+            if not csum.get("interrupted") and not csum.get("aborted"):
+                ndown = confirm.downgrade_unverified(result["findings"], True)
+                if ndown:
+                    print("[dogrulama] %d bulgu statik 'confirmed' idi ama tarayicida "
+                          "tetiklenmedi -> 'unconfirmed'" % ndown)
         if args.confirmed_only:
             if csum.get("supported"):
                 result["findings"] = [f for f in result["findings"] if f.get("verified")]

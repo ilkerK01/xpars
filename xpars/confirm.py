@@ -693,8 +693,12 @@ class Engine:
         name = f.get("param", "")
 
         if method in ("GET", "CSTI-GET"):
+            hpp = f.get("hpp")
             try:
-                target = params.set_param(url, name, payload)
+                if hpp:
+                    target = params.set_param_pollute(url, name, payload, hpp)
+                else:
+                    target = params.set_param(url, name, payload)
             except Exception:
                 return []
             return self._run(lambda p: p.goto(target, wait_until="domcontentloaded"))
@@ -1756,6 +1760,20 @@ def _log_confirm(f, eng):
     if f.get("poc"):
         ev["poc"] = f["poc"]
     rl.event("dogrulama", **ev)
+
+
+def downgrade_unverified(findings, supported):
+    if not supported:
+        return 0
+    n = 0
+    for f in findings or []:
+        if f.get("confidence") == "confirmed" and not f.get("verified") \
+                and not f.get("verify_skip"):
+            f["confidence"] = "unconfirmed"
+            f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+                "statik baglam somurulebilir gorundu ama tarayicida tetiklenmedi"
+            n += 1
+    return n
 
 
 def finding_key(f):

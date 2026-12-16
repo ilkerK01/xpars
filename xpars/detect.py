@@ -584,6 +584,14 @@ JS_COMMENT = ("//", "/*")
 _JS_NL = "\n\r\u2028\u2029"
 
 
+def _in_script_body(low, idx):
+    ts = low.rfind("<script", 0, idx)
+    if ts < 0:
+        return False
+    te = low.find(">", ts)
+    return 0 <= te < idx
+
+
 def _script_quote_breaks(body, p):
     low = _ascii_lower(body)
     start = 0
@@ -591,7 +599,8 @@ def _script_quote_breaks(body, p):
         i = body.find(p, start)
         if i < 0:
             return False
-        if _enclosing_special(low, i) == "script" and _script_executable(low, i):
+        if _enclosing_special(low, i) == "script" and _in_script_body(low, i) \
+                and _script_executable(low, i):
             q = _js_string_quote(body[_script_content_start(low, i):i])
             if q == "//":
                 k = min([j for j in (p.find(ch) for ch in _JS_NL) if j >= 0], default=-1)
@@ -605,7 +614,7 @@ def _script_quote_breaks(body, p):
                     return True
                 start = i + len(p)
                 continue
-            if q is None or (q == "`" and "${" in p):
+            if q is None or (q == "`" and "${" in p and _EXEC_RE.search(p)):
                 return True
             if q in p and _unescaped_quote(body, i, p, q):
                 return True

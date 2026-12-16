@@ -514,7 +514,7 @@ def _field_default(name, values):
 
 
 def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False,
-             orig_blocked=None, only=None, blocked_out=None, retry=False):
+             orig_blocked=None, only=None, blocked_out=None, retry=False, hpp=False):
     findings = []
     blind_sent = []
     for name in params.injectable(url):
@@ -539,6 +539,28 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                            payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
+        elif hpp:
+            for order in ("last", "first"):
+                mk2 = payloads.marker()
+
+                def hsend(p, _n=name, _o=order):
+                    try:
+                        return client.get(params.set_param_pollute(url, _n, p, _o))
+                    except Exception:
+                        return None
+
+                f2 = _build_finding(_probe_reflection(hsend, mk2, recall,
+                                                      orig_blocked=orig_blocked),
+                                    "GET", url, name, mk2, payloads_list, hsend,
+                                    client, evade, recall)
+                if f2 is not None:
+                    f2["hpp"] = order
+                    f2["how"] = (f2.get("how") or "reflected") + "+hpp-" + order
+                    f2["note"] = ((f2.get("note") + "; ") if f2.get("note") else "") + \
+                        "HTTP parametre kirliligi: ayni parametre iki kez, enjeksiyon %s" % (
+                            "ilk deger" if order == "first" else "son deger")
+                    findings.append(f2)
+                    break
         if blind and send(blind) is not None:
             blind_sent.append({"url": url, "param": name})
     return findings, blind_sent
@@ -1246,7 +1268,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
          json_forms=None, path_scan=False, multipart=False, json_templates=None,
          csti=False, graphql=None, dom_urls=None, prefilter=True, on_update=None,
          on_progress=None, do_harvest=False, recall=False, state=None,
-         waf_retry_wait=None):
+         waf_retry_wait=None, hpp=False):
     result = {"findings": [], "dom": [], "dom_pages": [], "blind_sent": [],
               "interrupted": False}
     if state is not None:
@@ -1288,7 +1310,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                     stats["http_error"] += 1
         blocked = []
         finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall,
-                                     orig_blocked=orig_blocked, blocked_out=blocked)
+                                     orig_blocked=orig_blocked, blocked_out=blocked,
+                                     hpp=hpp)
         if blocked:
             with lock:
                 blocked_map[u] = blocked

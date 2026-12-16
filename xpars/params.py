@@ -41,6 +41,25 @@ def set_param_raw(url, name, raw):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
+def set_param_pollute(url, name, raw, order="last"):
+    parts = urlsplit(url)
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    out = []
+    added = False
+    for k, v in pairs:
+        if k == name and not added:
+            benign = (k, v or "1")
+            inject = (k, raw)
+            out.extend([inject, benign] if order == "first" else [benign, inject])
+            added = True
+        else:
+            out.append((k, v))
+    if not added:
+        out.append((name, raw))
+    query = urlencode(out, safe="")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
 def add_param(url, name, value):
     parts = urlsplit(url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)

