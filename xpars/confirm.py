@@ -1641,16 +1641,124 @@ def _kill_tagged(tag):
     return pids
 
 
+def _nt_children(me):
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    k.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+    k.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    snap = k.CreateToolhelp32Snapshot(2, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    pids = []
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k.Process32FirstW(snap, ctypes.byref(e))
+        while ok:
+            if e.th32ParentProcessID == me and e.th32ProcessID != me:
+                pids.append(int(e.th32ProcessID))
+            ok = k.Process32NextW(snap, ctypes.byref(e))
+    finally:
+        k.CloseHandle(snap)
+    return pids
+
+
+_JOB = None
+
+
+def bind_children():
+    global _JOB
+    if os.name != "nt" or _JOB is not None:
+        return _JOB is not None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                        ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Io(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in
+                        ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                         "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class Ext(ctypes.Structure):
+            _fields_ = [("Basic", Basic), ("Io", Io),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        k.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD)
+        k.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        job = k.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        info = Ext()
+        info.Basic.LimitFlags = 0x2000
+        if not k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) or \
+                not k.AssignProcessToJobObject(job, k.GetCurrentProcess()):
+            k.CloseHandle(job)
+            return False
+        _JOB = job
+        return True
+    except Exception:
+        return False
+
+
+_PLAYWRIGHTS = []
+
+
+def user_stacks():
+    import traceback
+    out = []
+    for pw in list(_PLAYWRIGHTS):
+        try:
+            fiber = pw._impl_obj._connection._dispatcher_fiber
+            frame = fiber.parent.gr_frame
+        except Exception:
+            continue
+        if frame is None:
+            continue
+        try:
+            out.append("".join(traceback.format_stack(frame)))
+        except Exception:
+            continue
+    return out
+
+
 def _child_pids():
     me = os.getpid()
     pids = []
     try:
         if os.name == "nt":
-            ps = ("Get-CimInstance Win32_Process -Filter 'ParentProcessId=%d' | "
-                  "ForEach-Object { $_.ProcessId }" % me)
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                                 capture_output=True, text=True, timeout=60).stdout
-            pids = [int(x) for x in out.split() if x.strip().isdigit() and int(x) != me]
+            pids = _nt_children(me)
         else:
             kids = {}
             for d in os.listdir("/proc"):
@@ -1711,6 +1819,8 @@ def start_playwright():
         pw._xpars_cm = cm
     except Exception:
         pass
+    del _PLAYWRIGHTS[:-3]
+    _PLAYWRIGHTS.append(pw)
     return pw
 
 

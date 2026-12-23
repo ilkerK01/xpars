@@ -159,6 +159,50 @@ SPECIAL = (
 )
 
 
+def _tag_end(text, start, limit):
+    n = min(len(text), limit)
+    i = start + 1
+    quote = None
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            j = i - 1
+            while j > start and text[j].isspace():
+                j -= 1
+            if text[j] == "=":
+                quote = c
+        elif c == ">":
+            return i
+        i += 1
+    return -1
+
+
+def _tag_open_at(text, start, idx):
+    return _tag_end(text, start, idx) < 0
+
+
+_TAG_SCAN = 4000
+
+
+def _open_tag_start(text, idx):
+    i = max(0, idx - _TAG_SCAN)
+    while True:
+        i = text.find("<", i, idx)
+        if i < 0:
+            return -1
+        nxt = text[i + 1:i + 2]
+        if not (nxt.isalpha() and nxt.isascii()):
+            i += 1
+            continue
+        end = _tag_end(text, i, idx)
+        if end < 0:
+            return i
+        i = end + 1
+
+
 def _enclosing_special(low, idx):
     best = None
     best_pos = -1
@@ -168,6 +212,8 @@ def _enclosing_special(low, idx):
             continue
         close = low.find(closer, start + len(opener))
         if close != -1 and close < idx:
+            continue
+        if kind != "comment" and _tag_open_at(low, start, idx):
             continue
         if start > best_pos:
             best_pos = start
@@ -378,6 +424,11 @@ def _context_at(body, low, idx, marker, nonhtml_doc):
     pre = body[max(0, idx - 200):idx]
     in_tag = pre.rfind("<") > pre.rfind(">")
     tag_seg = pre[pre.rfind("<"):] if in_tag else ""
+    if not in_tag:
+        ts = _open_tag_start(body, idx)
+        if ts >= 0:
+            in_tag = True
+            tag_seg = body[ts:idx]
     if in_tag:
         attr_name, aq, vprefix, in_value = _attr_state(tag_seg)
     else:

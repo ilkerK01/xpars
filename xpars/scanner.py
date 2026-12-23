@@ -548,6 +548,7 @@ def _probe_reflection(send, mk, recall=False, allow_shape=True, orig_blocked=Non
                 "status": status, "body": body,
                 "contexts": _contexts_from(refs),
                 "case_exact": mk in body, "reachable": reachable,
+                "bare_status": getattr(base, "status_code", None),
                 "confirmed_any": any(r["confirmed"] for r in refs)}
     if reachable:
         sp = _split_probe(send, mk, recall, base_code)
@@ -711,6 +712,95 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
     return f
 
 
+TAG_PROBE = '<div title="%s"><a href="%s">%s</a></div>'
+TAG_BLIND_MAX = 14
+TAG_BLIND_BLOCKS = 3
+TAG_BLIND_ORDER = ("img", "svg", "iframe", "script", "body", "a", "div", "details", "input",
+                   "object", "embed", "video", "form")
+TAG_BLIND_EXTRA = ("<script src=data:,alert(1)></script>",)
+_SQUASH_RE = re.compile(r"""[\s"']+""")
+
+
+def _squash(s):
+    return _SQUASH_RE.sub("", s).lower()
+
+
+def _tag_landed(body, p):
+    core = _squash(p).rstrip(">/")
+    return len(core) >= 8 and core in _squash(body)
+
+
+def _tag_blind_set(payloads_list):
+    cm = {c: True for c in detect.PROBE_TAIL}
+    by = {}
+    for p in payloads.for_context("html", payloads_list, char_map=cm, evade=False):
+        if not p.startswith("<") or not p.endswith(">"):
+            continue
+        m = detect.PAYLOAD_TAG_RE.match(p)
+        if m:
+            by.setdefault(m.group(1).lower(), p)
+    out = [by[t] for t in TAG_BLIND_ORDER if t in by]
+    for p in TAG_BLIND_EXTRA:
+        if p not in out:
+            out.append(p)
+    return out[:TAG_BLIND_MAX]
+
+
+def _tag_mode(send, mk, pr, payloads_list):
+    if pr is None:
+        return None
+    if pr.get("mode") == "dead":
+        if pr.get("why") != "yansima-yok":
+            return None
+    elif pr.get("mode") != "normal" or pr.get("refs") or pr.get("reachable"):
+        return None
+    r = send(TAG_PROBE % (mk, mk, mk))
+    if r is None or _is_block(r):
+        return None
+    try:
+        body = r.text or ""
+    except Exception:
+        return None
+    seen = mk in body
+    if not seen and r.status_code == pr.get("bare_status", pr.get("status")):
+        return None
+    working = []
+    blocks = 0
+    last = (r.status_code, body)
+    for p in _tag_blind_set(payloads_list):
+        pr2 = send(p)
+        if pr2 is None:
+            continue
+        if _is_block(pr2):
+            blocks += 1
+            if blocks >= TAG_BLIND_BLOCKS:
+                break
+            continue
+        try:
+            txt = pr2.text or ""
+        except Exception:
+            continue
+        ct = _ctype(pr2)
+        if ct and not ("html" in ct or "svg" in ct or "xml" in ct):
+            continue
+        if _tag_landed(txt, p):
+            working.append(p)
+            last = (pr2.status_code, txt)
+    if not working:
+        return None
+    return {"working": working, "status": last[0], "body": last[1], "probes": seen}
+
+
+def _tag_finding(url, param, mk, tm):
+    cm = {c: True for c in detect.PROBE_TAIL}
+    f = _finding("GET", url, param, _synthetic_refs(["html"]), cm, tm["working"],
+                 tm["status"], tm["body"], tm["working"][0])
+    f["how"] = "tag-probe"
+    f["probe"] = "tag"
+    f["note"] = "duz isaret yansimadi; etiket bicimli girdi yansidi"
+    return f
+
+
 def _field_default(name, values):
     if values and values.get(name):
         return values[name]
@@ -741,6 +831,12 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 blocked_out.append(name)
         f = _build_finding(pr, "GET", url, name, mk,
                            payloads_list, send, client, evade, recall)
+        if f is None and not recall:
+            tm = _tag_mode(send, mk, pr, payloads_list)
+            if tm is not None:
+                f = _tag_finding(url, name, mk, tm)
+                _log_param({"mode": "tag", "status": tm["status"]}, "GET", url, name,
+                           "bulgu", f, working=tm["working"])
         if f is not None:
             findings.append(f)
         elif hpp:
@@ -767,7 +863,39 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                     break
         if blind and send(blind) is not None:
             blind_sent.append({"url": url, "param": name})
+    if not findings and only is None and not recall and NAME_SCAN:
+        f = _scan_param_name(client, url, payloads_list, evade, orig_blocked)
+        if f is not None:
+            findings.append(f)
     return findings, blind_sent
+
+
+NAME_SCAN = True
+
+
+def _scan_param_name(client, url, payloads_list, evade, orig_blocked):
+    mk = payloads.marker()
+
+    def send(p):
+        try:
+            return client.get(params.set_param(url, params.NAME_SLOT, p))
+        except Exception:
+            return None
+
+    first = send(mk)
+    try:
+        if first is None or mk not in (first.text or ""):
+            return None
+    except Exception:
+        return None
+    pr = _probe_reflection(send, mk, False, allow_shape=False, orig_blocked=orig_blocked)
+    f = _build_finding(pr, "GET", url, params.NAME_SLOT, mk, payloads_list, send, client,
+                       evade, False)
+    if f is not None:
+        f["how"] = (f.get("how") or "reflected") + "+param-name"
+        f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+            "enjeksiyon parametre ADINDA (deger degil)"
+    return f
 
 
 def scan_form(client, action, fields, payloads_list=None, blind=None, evade=False,

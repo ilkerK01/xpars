@@ -4,6 +4,7 @@ import argparse
 import os
 import random
 import sys
+import threading
 import time
 from urllib.parse import parse_qsl, urlsplit
 
@@ -334,11 +335,15 @@ def _safe_stdout():
 
 
 STALL_EXIT_CODE = 75
+STALL_EXIT_GRACE = 45.0
 REPORT_EVERY = 300.0
 
 
 def _stall_exit_fn(st):
     def fn(label):
+        last = threading.Timer(STALL_EXIT_GRACE, os._exit, (STALL_EXIT_CODE,))
+        last.daemon = True
+        last.start()
         kids = confirm._child_pids()
         try:
             import faulthandler
@@ -346,6 +351,8 @@ def _stall_exit_fn(st):
             if d:
                 with open(os.path.join(d, "takilma-yigini.txt"), "a", encoding="utf-8") as fh:
                     fh.write("sayfa: %s\n" % label)
+                    for stack in confirm.user_stacks():
+                        fh.write("bekleyen cagri:\n%s\n" % stack)
                     fh.flush()
                     faulthandler.dump_traceback(file=fh, all_threads=True)
         except Exception:
@@ -388,6 +395,7 @@ def _start_runlog(args, argv, label):
 
 def main(argv=None):
     status = "coktu"
+    confirm.bind_children()
     try:
         code = _main(argv)
         rl = runlog.get()

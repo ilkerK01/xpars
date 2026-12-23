@@ -16,7 +16,12 @@ def injectable(url):
     return [k for k, _ in parse_qsl(parts.query, keep_blank_values=True)]
 
 
+NAME_SLOT = "(parametre adi)"
+
+
 def set_param(url, name, value):
+    if name == NAME_SLOT:
+        return add_param(url, value, "1")
     parts = urlsplit(url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     new_pairs = [(k, value if k == name else v) for k, v in pairs]
