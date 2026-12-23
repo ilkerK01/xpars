@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import concurrent.futures as cf
+import itertools
 import re
 import sys
 import threading
@@ -8,7 +10,7 @@ import time
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from . import crlf as crlf_mod
-from . import detect, domtaint, harvest, params, payloads, refine, runlog, waf
+from . import adapt, detect, domtaint, harvest, params, payloads, refine, runlog, waf
 
 DOM_HASH_SOURCES = ("location.hash", "location.href", "document.url",
                     "document.documenturi")
@@ -125,68 +127,256 @@ def _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden):
 
 def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                     recall=False, broaden=False, prefix="", require_tag=False,
-                    keep=None, budget=None, stats=None, base_code=None, host=None):
-    working = []
-    tried = set()
+                    keep=None, budget=None, stats=None, base_code=None, host=None,
+                    canary=None, scout_ok=True):
+    main_work = []
+    scout_work = []
+    main_tried = set()
+    scout_tried = set()
     cache = {}
-    blocked = 0
-    streak = 0
+    scouted = set()
+    noted = []
+    learned = []
+    st = stats if stats is not None else {}
+    box = {"blocked": 0, "streak": 0, "sent": 0, "main_sent": 0, "main": True,
+           "run": 0, "checked": 0, "gap": adapt.CANARY_AFTER}
     hot = host is not None and _WAF_CUTS.get(host, 0) >= WAF_HOT_AFTER
     cut_at = WAF_STREAK_HOT if hot else WAF_STREAK
     limit = DEFAULT_PARAM_BUDGET if budget is None else budget
-    sent = 0
     if not payloads_list:
-        return working, blocked
-    for ctx, p0 in _payload_stream(contexts, payloads_list, char_map, evade,
-                                   recall, broaden):
+        return main_work, 0
+    gen = _payload_stream(contexts, payloads_list, char_map, evade, recall, broaden)
+    use_adapt = adapt.ENABLED and host is not None and scout_ok
+    can_scout = use_adapt and adapt.scout_allowed(host)
+    if use_adapt and not can_scout:
+        st["scout_paused"] = True
+    scout = None
+
+    def start_scout():
+        key = (tuple(contexts), tuple(sorted(char_map.items())), bool(recall),
+               bool(broaden), id(payloads_list), len(payloads_list))
+        pool = _SCOUT_POOLS.get(key)
+        if pool is None:
+            pool = list(itertools.islice(
+                _payload_stream(contexts, payloads_list, char_map, True, recall, broaden),
+                adapt.MATERIALIZE))
+            if len(_SCOUT_POOLS) >= 64:
+                _SCOUT_POOLS.clear()
+            _SCOUT_POOLS[key] = pool
+        if keep is not None:
+            pool = [it for it in pool if keep(it[1], it[0])]
+        sc = adapt.Scout(pool, host)
+        st["scout_families"] = sc.families()
+        if sc.skipped_dead:
+            st["scout_dead"] = len(sc.skipped_dead)
+        return sc
+
+    def record(p, pr, scouting):
+        box["sent"] += 1
+        st["sent"] = box["sent"]
+        cache[p] = pr
+        soft = pr is None or getattr(pr, "status_code", None) == 429
+        is_block = _blocked_resp(pr, base_code)
+        if is_block:
+            box["run"] += 1
+            if pr is not None:
+                box["blocked"] += 1
+            if host is not None:
+                if pr is not None:
+                    _WAF_T[host] = time.time()
+                if use_adapt and not soft and not box.get("mute"):
+                    fam = adapt.family(p)
+                    adapt.note(host, fam, "block")
+                    noted.append(fam)
+                    adapt.learn(host, p, True)
+                    learned.append(p)
+                if scouting:
+                    adapt.scout_blocked(host)
+        else:
+            box["run"] = 0
+            box["checked"] = 0
+            if use_adapt:
+                adapt.learn(host, p, False)
+                if scout is not None:
+                    adapt.note(host, adapt.family(p), "pass")
+        return is_block and not soft
+
+    def landed(p, ctxs, pr):
+        if pr is None or _is_block(pr, base_code):
+            return False
+        try:
+            body = pr.text
+        except Exception:
+            return False
+        ct = pr.headers.get("Content-Type", "")
+        return any(_payload_landed(body, p, c, require_tag=require_tag, ct=ct) for c in ctxs)
+
+    def main_streak(pr):
+        if not _is_block(pr, base_code):
+            box["streak"] = 0
+            return
+        box["streak"] += 1
+        if cut_at and box["streak"] >= cut_at and not main_work:
+            st["waf_cutoff"] = box["streak"]
+            if host is not None:
+                _WAF_CUTS[host] = _WAF_CUTS.get(host, 0) + 1
+            box["main"] = False
+
+    def main_step(ctx, p0):
+        saw_block = False
         cands = [p0]
         if prefix and not p0.startswith(prefix) and ("<" in p0 or '"' in p0 or "'" in p0):
             cands.append(prefix + p0)
         for p in cands:
-            if (ctx, p) in tried or p in working:
+            if not box["main"]:
+                break
+            if (ctx, p) in main_tried or p in main_work:
                 continue
-            tried.add((ctx, p))
+            main_tried.add((ctx, p))
             if keep is not None and not keep(p, ctx):
                 continue
             if p in cache:
                 pr = cache[p]
+                if p in scouted:
+                    scouted.discard(p)
+                    box["main_sent"] += 1
+                    main_streak(pr)
+                    saw_block = saw_block or _is_block(pr, base_code)
             else:
-                if limit and sent >= limit:
-                    if stats is not None:
-                        stats["budget_exhausted"] = True
-                    return working, blocked
+                if limit and box["main_sent"] >= limit:
+                    st["budget_exhausted"] = True
+                    box["main"] = False
+                    break
                 pr = send(p)
-                sent += 1
-                if stats is not None:
-                    stats["sent"] = sent
-                cache[p] = pr
-                if _is_block(pr, base_code):
-                    blocked += 1
-                    streak += 1
-                    if host is not None:
-                        _WAF_T[host] = time.time()
-                    if cut_at and streak >= cut_at and not working:
-                        if stats is not None:
-                            stats["waf_cutoff"] = streak
-                        if host is not None:
-                            _WAF_CUTS[host] = _WAF_CUTS.get(host, 0) + 1
-                        return working, blocked
+                box["main_sent"] += 1
+                saw_block = record(p, pr, False) or saw_block
+                main_streak(pr)
+            if landed(p, [ctx], pr):
+                main_work.append(p)
+                if host is not None and use_adapt:
+                    adapt.note(host, adapt.family(p), "land")
+            if len(main_work) >= 20:
+                box["main"] = False
+        return saw_block
+
+    def scout_step(ctx, p):
+        if (ctx, p) in scout_tried or p in scout_work:
+            return "skip", False
+        scout_tried.add((ctx, p))
+        fresh = False
+        if p in cache:
+            pr = cache[p]
+        else:
+            pr = send(p)
+            fresh = True
+            record(p, pr, True)
+            scouted.add(p)
+        if _blocked_resp(pr, base_code):
+            return "block", fresh
+        ctxs = [ctx] + [c for c in contexts if c != ctx and (keep is None or keep(p, c))]
+        if landed(p, ctxs, pr):
+            if p not in main_work:
+                scout_work.append(p)
+            st.setdefault("scout_landed", adapt.family(p))
+            adapt.note(host, adapt.family(p), "land")
+            return "land", fresh
+        return "pass", fresh
+
+    def scout_shut():
+        if canary is None:
+            return False
+        if box["run"] - box["checked"] < box["gap"]:
+            return False
+        box["checked"] = box["run"]
+        if not _blocked_resp(send(canary), base_code):
+            box["gap"] *= 2
+            return False
+        st["host_blocked"] = box["run"]
+        box["mute"] = True
+        adapt.forgive(host, noted)
+        adapt.unlearn(host, learned)
+        del noted[:]
+        del learned[:]
+        return True
+
+    if can_scout and (evade or adapt.hot(host)):
+        scout = start_scout()
+    while True:
+        moved = False
+        if box["main"]:
+            nxt = next(gen, None)
+            if nxt is None:
+                box["main"] = False
+            else:
+                moved = True
+                if main_step(nxt[0], nxt[1]) and scout is None and can_scout:
+                    scout = start_scout()
+        if len(main_work) >= 20:
+            break
+        if scout is not None:
+            if not adapt.scout_allowed(host):
+                st["scout_paused"] = True
+                scout_end(scout, st, host)
+                scout = None
+                can_scout = False
+            elif scout_shut():
+                scout_end(scout, st, host, shut=True)
+                scout = None
+                can_scout = False
+        if scout is not None and len(scout_work) < 20 and len(main_work) < SCOUT_UNTIL:
+            text = scout.probe()
+            if text is not None:
+                moved = True
+                pr = send(text)
+                is_block = _blocked_resp(pr, base_code)
+                box["sent"] += 1
+                st["sent"] = box["sent"]
+                st["scout_probes"] = st.get("scout_probes", 0) + 1
+                soft = pr is None or getattr(pr, "status_code", None) == 429
+                if not (is_block and soft):
+                    adapt.learn(host, text, is_block)
+                scout.probe_feedback(is_block)
+                if is_block:
+                    box["run"] += 1
+                    box["blocked"] += 1
+                    if not soft:
+                        learned.append(text)
+                    _WAF_T[host] = time.time()
+                    adapt.scout_blocked(host)
                 else:
-                    streak = 0
-            if pr is None or _is_block(pr, base_code):
+                    box["run"] = 0
+                    box["checked"] = 0
                 continue
-            try:
-                body = pr.text
-            except Exception:
-                continue
-            ct = pr.headers.get("Content-Type", "")
-            if _payload_landed(body, p, ctx, require_tag=require_tag, ct=ct):
-                working.append(p)
-            if len(working) >= 20:
-                return working, blocked
-    if stats is not None:
-        stats["sent"] = sent
-    return working, blocked
+            for _ in range(64):
+                item = scout.next()
+                if item is None:
+                    break
+                moved = True
+                verdict, fresh = scout_step(item[0], item[1])
+                scout.feedback(verdict, fresh)
+                if verdict != "skip":
+                    break
+        if not moved:
+            break
+    if scout is not None:
+        scout_end(scout, st, host)
+    working = main_work + [p for p in scout_work if p not in main_work]
+    return working, box["blocked"]
+
+
+def scout_end(scout, st, host, shut=False):
+    st["scout_sent"] = st.get("scout_sent", 0) + scout.sent
+    st["scout_blocked"] = st.get("scout_blocked", 0) + scout.blocks
+    if not shut:
+        adapt.scout_result(host, scout.blocks, scout.landed_any, scout.passes)
+
+
+SCOUT_UNTIL = 5
+_SCOUT_POOLS = {}
+
+
+def _blocked_resp(pr, base_code):
+    return pr is None or _is_block(pr, base_code)
 
 
 def _payload_landed(body, p, ctx, require_tag=False, ct=""):
@@ -205,12 +395,13 @@ def _payload_landed(body, p, ctx, require_tag=False, ct=""):
     for f in forms:
         if not detect.payload_lands(body, f, ctx):
             continue
-        if require_tag and not detect.TAG_RE.search(f):
+        if require_tag and not detect.TAG_RE.search(f) and ctx not in TAGLESS_LAND_CONTEXTS:
             continue
         return True
     return False
 
 
+TAGLESS_LAND_CONTEXTS = ("uri", "attribute", "attribute_unquoted", "script")
 WAF_EVADE_CONTEXTS = ("html", "attribute", "script", "uri", "encoded")
 
 
@@ -410,6 +601,15 @@ def _log_param(pr, method, url, param, verdict, f=None, pstats=None, working=(),
                 ev["butce_bitti"] = True
             if pstats.get("waf_cutoff"):
                 ev["waf_kesildi"] = pstats["waf_cutoff"]
+            if pstats.get("scout_sent"):
+                ev["kesif"] = pstats["scout_sent"]
+                ev["kesif_engel"] = pstats.get("scout_blocked", 0)
+            if pstats.get("scout_landed"):
+                ev["gecen_aile"] = pstats["scout_landed"]
+            if pstats.get("host_blocked"):
+                ev["host_engeli"] = pstats["host_blocked"]
+            if pstats.get("scout_paused"):
+                ev["kesif_durdu"] = True
         if blocked:
             ev["engellenen"] = blocked
         if working:
@@ -455,6 +655,8 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
                                            keep=keep, stats=pstats,
                                            base_code=pr.get("base_code"),
                                            host=refine.host(url),
+                                           canary=pr.get("marker") or mk,
+                                           scout_ok=(method == "GET"),
                                            budget=(PARAM_BUDGET if PARAM_BUDGET is not None
                                                    else (RECALL_PARAM_BUDGET if recall
                                                          else DEFAULT_PARAM_BUDGET)))
@@ -488,6 +690,8 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
             f["probe_blocked"] = blocked
         if pstats.get("waf_cutoff"):
             f["waf_cutoff"] = pstats["waf_cutoff"]
+        if pstats.get("host_blocked"):
+            f["host_blocked"] = pstats["host_blocked"]
         _log_param(pr, method, url, param, "bulgu", f, pstats, working, blocked)
         return f
     f = _finding(method, url, param, pr["refs"], pr["char_map"], working,
@@ -852,10 +1056,12 @@ def _dom_pass(client, urls, pages_out=None, max_js=12):
         hits = hits + detect.dom_inline_findings(mbody)
         hits = hits + detect.dom_taint_findings(" ; ".join(detect.SCRIPT_RE.findall(mbody)))
         n_js = 0
+        sig_parts = []
         for src in detect.script_srcs(mbody):
             jsurl = refine.safe_join(u, src)
             if not jsurl or not jsurl.startswith("http") or _skip_js(jsurl):
                 continue
+            sig_parts.append(jsurl.split("?")[0].split("#")[0])
             if n_js >= max_js:
                 break
             n_js += 1
@@ -881,8 +1087,13 @@ def _dom_pass(client, urls, pages_out=None, max_js=12):
             flags = (flags[0] or cached[2][0], flags[1] or cached[2][1],
                      tuple(dict.fromkeys(flags[2] + cached[2][2]))[:4])
         if pages_out is not None:
+            inline = sorted(set(str(h.get("sources")) + str(h.get("sinks"))
+                                for h in hits if not h.get("script")))
+            sig = hashlib.md5(("|".join(sorted(set(sig_parts))) + "#"
+                               + "|".join(inline)).encode("utf-8", "replace")).hexdigest()[:12]
             pages_out.append({"url": u, "params": names[:60], "path_src": flags[0],
-                              "ref_src": flags[1], "origin_hints": list(flags[2])})
+                              "ref_src": flags[1], "origin_hints": list(flags[2]),
+                              "lead": len(hits), "sig": sig})
         best = {}
         order = []
         for h in hits:

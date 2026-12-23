@@ -269,30 +269,50 @@ these with a tick and moves them to the `-confirmed` detect file.
 - `--full-payloads` — expanded pool (`xpars/data/payloads_full.txt`, ~4500 vectors, brand
   traces stripped); thorough but slow.
 - `--evade` — multiply payloads with encoding variants when a WAF/filter is present.
-- `--param-budget N` — max payload requests per parameter (default 600; `--recall` raises to
-  3000; 0 = unlimited).
-
-**Vectors** (see the table above): `--path-scan`, `--header-scan`, `--csti`, `--crlf`,
-`--multipart`, `--stored` (+ `--stored-max N`), `--hpp`, `--discover` (+ `--discover-full`,
-`--param-wordlist`, `--discover-endpoints`, `--discover-method`), `--brute-params`,
-`--graphql-query`/`--graphql-vars`/`--graphql-url`, `--blind`/`--blind-url`/`--blind-listen`/
-`--blind-wait`, `--thorough`.
-
-**Network & politeness**
-
-- `--proxy http://127.0.0.1:8080` (route through Burp), `--rps N` (per-host requests/sec),
-  `--max-rps N` (global cap across all hosts behind one CDN/WAF), `--no-adapt` (disable
-  adaptive slow-down; by default 3 consecutive blocks double a host's interval, up to 8x,
-  recovering one step after 2 quiet minutes), `--no-waf`, `--waf-retry-wait N`,
-  `--user-agent`, `-H/--header`, `--cookie`, `--timeout`, `--delay`, `-t/--threads`,
-  `--insecure` (skip TLS verification for self-signed labs).
-
-**Browser confirmation**
-
-- `--confirm` / `--no-confirm` (default on when Playwright is present), `--confirm-timeout`,
-  `--confirm-wait MS`, `--taint-pages N`, `--dom-brute-cap N`, `--browser-recycle N`,
-  `--mem-limit PCT`, `--stall-limit SEC`, `--confirmed-only` (drop everything the browser
-  did not verify).
+- WAF-adaptive scouting (on by default, GET parameters only): the fixed payload order is
+  sent as before, with its own list and its own 20-consecutive-block cut-off; what the
+  scout finds is added after it and never takes a place in that list. From the first
+  payload a filter rejects on a host, a second "scout" lane runs next to it and works out
+  which part of the payload the filter objects to. Each payload is split into tokens:
+  words (`alert`, `javascript`), tag opens (`<svg`), handlers (`onload=`), calls
+  (`alert(`), single characters (`<`, `(`, `` ` ``, `%`) and a few generic shapes (any
+  tag, any handler, any call). A request that passes clears every token in it; a blocked
+  request leaves the tokens that are not yet cleared as suspects. The scout first sends
+  up to 8 harmless one-rule probes (`alert`, `<svg>`, `onload=1`, `<xqz>`) to pin the
+  rule down, then sends only payloads that the learned rules do not predict to be
+  blocked, least suspicious first, and keeps going in what lands. It stops once the
+  fixed order has 5 working payloads of its own. The scout lane adds at most 12 blocked
+  and 80 total requests per parameter; the block allowance halves for every parameter on
+  the host where nothing landed (12, 6, 3, 2), drops to 2 at once when the host blocks
+  everything, and comes back as soon as a scout payload passes. A per-host ledger
+  (`<state>.defter.json`, reloaded on `--resume`) keeps the learned rules, so later
+  parameters start with them; two predicted blocks are re-checked per parameter in case
+  the filter changed. The rules learned per host are written to the run log as
+  `waf-kural`. After 6 blocks in a row one harmless request tells a payload filter from
+  an IP-level block (the gap doubles each time it passes): if that is blocked too, the
+  scout stops for the parameter, what was learned from those blocks is undone and
+  nothing more is learned there; the fixed order carries on under its own cut-off. A
+  host that takes 40 scout blocks in 10 minutes gets no scouting until the window clears
+  (with several threads a few requests already in flight can land on top). A 429 or a
+  dropped connection is never learned as a rule and does not start the scout. POST,
+  JSON, header, cookie and path injection get no scout and no probes. The `--evade`
+  mutations are part of both lanes under a filter, among them bracket-free and
+  parenthesis-free forms: `javascript:alert%281%29`, `javascript://%0aalert`1``,
+  `\u0061lert(1)`, `top.onerror=alert;throw+1`, ``setTimeout`alert\x281\x29` ``,
+  `onload=&#97;lert(1)`; the browser check keeps the same form when it swaps in its
+  marker, and after 5 blocked checks in a row it tries those forms itself before going
+  on with the remaining candidates. Limits: a filter that URL-decodes twice sees through
+  the percent forms; a filter that scores combinations instead of single patterns is
+  only learned as "this exact combination is blocked"; a block page served with 200 is
+  not recognised as a block; rules are kept per host, so a rule that only one path or
+  parameter has is assumed for the whole host until a payload passes.
+  `--no-family-order` turns the scout off.
+- `--taint-pages N` (default 40 per host, 0 = unlimited) caps how many pages get the
+  run-time DOM trace. The first N pages of a host are taken in crawl order as before.
+  On top of them, up to N/2 more pages per host are traced from what the cap would have
+  dropped: first pages where the static pass saw a source or sink, then the first page
+  of every script set not traced yet. The console prints how many pages the cap left
+  untraced.
 
 **Session & state**
 

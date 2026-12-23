@@ -7,8 +7,8 @@ import sys
 import time
 from urllib.parse import parse_qsl, urlsplit
 
-from . import (blind, burp, confirm, crawl, dirscan, discover as discover_mod, domtaint,
-               http, memguard, params as paramlib, passive, payloads, refine, render, report,
+from . import (adapt as payload_adapt, blind, burp, confirm, crawl, dirscan,
+               discover as discover_mod, domtaint, http, memguard, params as paramlib, passive, payloads, refine, render, report,
                runlog, scanner, scope, session as session_mod, state as state_mod, stored,
                waf)
 
@@ -168,6 +168,8 @@ def build_parser():
     p.add_argument("--rps", type=float, default=0.0)
     p.add_argument("--max-rps", dest="max_rps", type=float, default=0.0)
     p.add_argument("--no-adapt", dest="adapt", action="store_false", default=True)
+    p.add_argument("--no-family-order", dest="no_family_order", action="store_true",
+                   default=False)
     p.add_argument("--no-post", dest="post", action="store_false", default=True)
     p.add_argument("--stealth", choices=["low", "medium", "high"], default=None)
     p.add_argument("--spray", dest="spray", action="store_true", default=True)
@@ -968,6 +970,11 @@ def _main(argv=None):
         except Exception as exc:
             sys.stderr.write("[uyari] durum dosyasi acilamadi: %s\n" % type(exc).__name__)
             st = None
+    payload_adapt.ENABLED = not args.no_family_order
+    if payload_adapt.ENABLED and args.state_path:
+        n_led = payload_adapt.bind(args.state_path + ".defter.json", resume=args.resume)
+        if n_led:
+            print("[devam] payload defteri yuklendi: %d aile kaydi" % n_led)
     result = scanner.scan(client, get_scan_list, threads=args.threads,
                           payloads_list=payload_list, blind=args.blind,
                           post_forms=post_forms, crlf=args.crlf,
@@ -982,6 +989,21 @@ def _main(argv=None):
                           waf_retry_wait=(None if args.waf_retry_wait < 0
                                           else args.waf_retry_wait),
                           hpp=args.hpp)
+    payload_adapt.save()
+    for _lh, _ld in payload_adapt.snapshot().items():
+        _blk = sum(v["block"] for v in _ld.values())
+        if not _blk:
+            continue
+        _won = sorted((f for f, v in _ld.items() if v["land"]),
+                      key=lambda f: -_ld[f]["land"])
+        runlog.get().event("defter", h=_lh, engel=_blk,
+                           gecen=[f for f, v in _ld.items() if v["pass"] and not v["block"]][:12],
+                           olu=[f for f, v in _ld.items() if v["block"] and not v["pass"]][:12],
+                           calisan=_won[:6])
+    for _lh in payload_adapt.learned_hosts():
+        _rules = payload_adapt.rules(_lh)
+        if _rules:
+            runlog.get().event("waf-kural", h=_lh, kural=_rules)
     interrupted = result.get("interrupted")
     aborted = False
     confirm_broken = False

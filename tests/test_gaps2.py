@@ -205,7 +205,7 @@ def test_reflected_cases_verified_and_poc_fires_independently(srv):
         u = report.poc_url(f)
         assert u, path
         assert _gt_fires(u, wait=1500), (path, u)
-    assert "confirm(" in by["/alertwaf"]["verified_payload"]
+    assert "alert(" not in by["/alertwaf"]["verified_payload"]
     assert by["/alertwaf"]["severity"] in ("critical", "high")
 
 

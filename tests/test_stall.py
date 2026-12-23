@@ -335,7 +335,9 @@ def test_payload_waf_streak_cutoff():
         res = scanner.scan(http.Client(timeout=5), [base + "/a?q=1", base + "/b?q=1",
                                                     base + "/c?q=1"], threads=1,
                            payloads_list=payloads.load())
-        assert W.hits <= scanner.WAF_STREAK * 2 + scanner.WAF_STREAK_HOT + 5, W.hits
+        from xpars import adapt
+        scout_extra = adapt.SCOUT_BLOCKS + 2 * adapt.RECHECK + 3
+        assert W.hits <= scanner.WAF_STREAK * 2 + scanner.WAF_STREAK_HOT + 5 + scout_extra, W.hits
         fs = [f for f in res["findings"] if f.get("waf_cutoff")]
         assert fs, res["findings"]
     finally:
