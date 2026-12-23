@@ -791,9 +791,9 @@ def _tag_mode(send, mk, pr, payloads_list):
     return {"working": working, "status": last[0], "body": last[1], "probes": seen}
 
 
-def _tag_finding(url, param, mk, tm):
+def _tag_finding(url, param, mk, tm, method="GET"):
     cm = {c: True for c in detect.PROBE_TAIL}
-    f = _finding("GET", url, param, _synthetic_refs(["html"]), cm, tm["working"],
+    f = _finding(method, url, param, _synthetic_refs(["html"]), cm, tm["working"],
                  tm["status"], tm["body"], tm["working"][0])
     f["how"] = "tag-probe"
     f["probe"] = "tag"
@@ -916,8 +916,15 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
             except Exception:
                 return None
 
-        f = _build_finding(_probe_reflection(send, mk, recall), method, action, name, mk,
+        pr = _probe_reflection(send, mk, recall)
+        f = _build_finding(pr, method, action, name, mk,
                            payloads_list, send, client, evade, recall)
+        if f is None and not recall:
+            tm = _tag_mode(send, mk, pr, payloads_list)
+            if tm is not None:
+                f = _tag_finding(action, name, mk, tm, method)
+                _log_param({"mode": "tag", "status": tm["status"]}, method, action, name,
+                           "bulgu", f, working=tm["working"])
         if f is not None:
             f["form_fields"] = list(fields)
             f["form_values"] = {n: _field_default(n, values) for n in fields}

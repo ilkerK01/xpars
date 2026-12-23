@@ -149,6 +149,8 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
 | Surface | Flag | Default |
 |---|---|---|
 | URL query parameters | — | on |
+| Parameter **names** (a name echoed unescaped) | none | on, one extra request per URL |
+| Tag-shaped input on values that do not echo plain text | none | on, one extra request per dead parameter |
 | GET/POST form fields | — | on (POST off with `--no-post`) |
 | Flat & nested JSON body | `--data` / `--json` / `--json-data` | with data |
 | Multipart form fields | `--multipart` | off |
@@ -248,6 +250,47 @@ these with a tick and moves them to the `-confirmed` detect file.
   page is reopened with a sink-appropriate payload (markup, JS break, `javascript:`) and a
   dialog is awaited. Names read via `URLSearchParams.get` are collected at runtime and
   retried in a second pass. External (CDN) scripts are covered too.
+- **Whole query / whole fragment.** Pages that pass `location.search` or `location.hash`
+  as one piece to a URL sink (`a.href`, `form.action`, `formaction`, `iframe.src`,
+  `location.assign`, `window.open`, `script.src`, `base.href`, `fetch`, `xhr.open`, SVG
+  `xlink:href`) are tested with the payload as the entire query or fragment. Script and
+  fetch targets are tested with an address on `xpars-origin.invalid`; that host does not
+  exist; every request to it is intercepted inside the browser, answered with a one-line
+  `alert(marker)` script when it carries a marker and aborted otherwise, so nothing is
+  resolved or sent. Prefix- and suffix-wrapped addresses (`'https://cdn' + x + '/lib.js'`,
+  `x + '/api/v1'`) are covered.
+- **postMessage shapes.** The source of every `message` listener is read at runtime.
+  Property names it reads and the literals it compares against (`data.action === 'exec'`,
+  `switch (data.type) { case 'render': ... }`) become the message shapes that are sent,
+  as an object and as JSON text. Hosts named in the origin check, also when the allowed
+  pattern lives in a variable outside the handler, yield attacker-reachable look-alike
+  origins (`https://<host>.xpars-origin.invalid`, `https://xpars<host>`); an exact
+  `origin === 'https://host'` check is therefore not reported. The message shape that
+  fired is written into the finding's note. Literals that name a state-changing action
+  (delete, logout, pay, save, send, ...) are never sent, and while shaped messages are
+  being delivered the browser aborts every request that is not GET/HEAD/OPTIONS. Shaped
+  messages have their own budget of three confirmation attempts per page and do not
+  consume the budget of the other flows.
+- **Storage and cookie sources.** Keys the page reads from `localStorage`,
+  `sessionStorage` and `document.cookie` are collected (runtime `getItem` calls, existing
+  keys, property-style reads in the page's scripts, names passed to cookie readers). One
+  extra page load serves a canary for each key without writing to the real storage; a
+  canary that reaches a sink is then confirmed with a payload. A key whose current value
+  is JSON, or that the page passes to `JSON.parse`, keeps its JSON shape with the canary
+  in every string field. Such findings carry
+  `precondition: stored-source` and `medium` severity: the attacker has to be able to
+  write that value first. Pages of one host with the same keys and the same scripts get
+  this extra load at most three times.
+- **AngularJS.** Besides the generic constructor payloads, the confirmation tries sandbox
+  escapes for the 1.x line and follows custom interpolation symbols
+  (`$interpolateProvider.startSymbol('[[')`). Input that already lands inside an
+  expression is tested as a bare expression.
+- **Clicks stay on the page.** Elements nested in a link or a submit button are clicked so
+  that the page's own handlers run, but the link's navigation and the form's submission
+  are cancelled afterwards (`javascript:` targets excepted). Every window a page opens on
+  its own is closed at once; such a window may run a `javascript:` address but its
+  network navigations are aborted. A page therefore cannot pull the browser to other
+  sites, submit forms or pile up windows.
 - **Watchdog & resume.** If a page job makes no progress for `--stall-limit` seconds the
   browser is killed; with `--state` the process exits 75 and `--resume` continues, the
   stalled job retried once at the end and then skipped permanently. Finished work is never
@@ -360,7 +403,15 @@ record.
 - Form submission in `--stored` can create records or emails on the target; `--no-post`
   avoids all POST/JSON form submission.
 - The tool injects dialog-based proof-of-concept payloads only; it does not carry
-  out-of-tool exfiltration or external-script vectors.
+  out-of-tool exfiltration or external-script vectors. The `xpars-origin.invalid`
+  addresses used for script-address sinks are answered inside the local browser.
+- A `429` is treated as a rate limit, not as a filter: the request is retried after the
+  server's `Retry-After` (capped at 60 s; without the header after 1, 2, 5 and 15 s) and
+  every thread talking to that host waits with it. A host that still answers `429` after
+  two full rounds is no longer waited on until it has answered five requests in a row
+  normally.
+- If the scan is killed, the browser processes die with it (Windows Job Object), so an
+  interrupted run cannot leave browsers behind.
 
 Flags are aligned with xss0r where they overlap: `--get`, `--urls`, `--payloads`,
 `--shuffle`, `--clear`, `-t/--threads`, `--delay`, `--timeout`, `--blind`, `-H/--header`,

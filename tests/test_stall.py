@@ -372,8 +372,9 @@ def test_cli_resume_keeps_static_dom_results_and_skips_hung_page(srv, tmp_path):
     r1 = _run(base, cwd, env)
     assert r1.returncode == 75, r1.stderr[-800:]
     recs = [json.loads(x) for x in open(state, encoding="utf-8") if x.strip()]
-    assert any(r.get("t") == "confirm" and str(r.get("k")).startswith("STATIK ")
-               and "/ls?" in r["k"] for r in recs), recs[-6:]
+    assert any(r.get("t") == "taint" and "/ls?" in str(r.get("k"))
+               and any(ld.get("verified") for ld in (r.get("l") or []))
+               for r in recs), recs[-6:]
     before = dict(H.hits)
     codes = []
     for _ in range(3):
@@ -387,7 +388,7 @@ def test_cli_resume_keeps_static_dom_results_and_skips_hung_page(srv, tmp_path):
     res = json.load(open(out, encoding="utf-8"))
     ls = [d for d in res.get("dom", []) if "/ls?" in d.get("url", "")]
     hang = [d for d in res.get("dom", []) if "/lshang?" in d.get("url", "")]
-    assert ls and ls[0].get("verified"), res.get("dom")
+    assert any(d.get("verified") for d in ls), res.get("dom")
     assert hang and not hang[0].get("verified") and hang[0].get("verify_skip"), hang
 
 

@@ -35,6 +35,85 @@ def _sanitize(v, allowed):
     return out
 
 
+_HASH = "var p=location.hash.substr(1);"
+_SRCH = "var p=location.search.substr(1);"
+DOM_PAGES = {
+    "ahref": "<script>%svar a=document.createElement('a');a.href=p;a.textContent='git';"
+             "document.body.appendChild(a);</script>" % _HASH,
+    "winopen": "<script>%swindow.open(p);</script>" % _HASH,
+    "assign": "<script>%sif(p)location.assign(p);</script>" % _SRCH,
+    "srcalan": "<script>%svar s=document.createElement('script');"
+               "s.src='https://cdn'+p+'/lib.js';document.body.appendChild(s);</script>" % _HASH,
+    "srcyol": "<script>%svar s=document.createElement('script');"
+              "s.src='/'+p;document.body.appendChild(s);</script>" % _HASH,
+    "fetch": "<div id=o></div><script>%sfetch(p).then(function(r){return r.text();})"
+             ".then(function(b){document.getElementById('o').innerHTML=b;});</script>" % _HASH,
+    "base": "<script>%svar b=document.createElement('base');b.href=p;"
+            "document.head.appendChild(b);var s=document.createElement('script');"
+            "s.src='exploit.js';document.body.appendChild(s);</script>" % _HASH,
+    "svga": "<script>%svar n='http://www.w3.org/2000/svg';"
+            "var g=document.createElementNS(n,'svg');g.setAttribute('width',300);"
+            "g.setAttribute('height',80);var a=document.createElementNS(n,'a');"
+            "a.setAttributeNS('http://www.w3.org/1999/xlink','xlink:href',p);"
+            "var t=document.createElementNS(n,'text');t.textContent='baglanti';"
+            "t.setAttribute('x',10);t.setAttribute('y',30);a.appendChild(t);g.appendChild(a);"
+            "document.body.appendChild(g);</script>" % _SRCH,
+    "msgsekil": "<script>window.addEventListener('message',function(e){"
+                "if(e.data&&e.data.action==='exec'){eval(e.data.code);}});</script>",
+    "msgjson": "<script>window.addEventListener('message',function(e){var c;"
+               "try{c=JSON.parse(e.data);}catch(x){return;}"
+               "document.write('<scr'+'ipt src=\"'+c.adres+'\"></scr'+'ipt>');});</script>",
+    "msgorigin": "<script>var izin=/https?:\\/\\/portal.example.gov/;"
+                 "window.addEventListener('message',function(e){"
+                 "if(e.origin.match(izin)){eval(e.data);}});</script>",
+    "msgsiki": "<script>window.addEventListener('message',function(e){"
+               "if(e.origin!=='https://portal.example.gov')return;eval(e.data);});</script>",
+    "depo": "<div id=o></div><script>var v=localStorage.tercih;"
+            "if(v){document.getElementById('o').innerHTML=v;}</script>",
+    "cerez": "<div id=o></div><script>function oku(n){var p=document.cookie.split(/;\\s*/);"
+             "for(var i=0;i<p.length;i++){if(p[i].indexOf(n+'=')===0)"
+             "return p[i].substr(n.length+1);}return '';}"
+             "var t=oku('tema');if(t){document.getElementById('o').innerHTML=t;}</script>",
+    "depoguvenli": "<div id=o></div><script>document.getElementById('o').textContent="
+                   "sessionStorage.getItem('ad')||'';</script>",
+    "secici": "<div id=o></div><script>function eskiJq(s){var m=/^(?:[^<]*(<[\\w\\W]+>)[^>]*$"
+              "|#([\\w\\-]*)$)/.exec(s);if(m&&m[1]){document.getElementById('o').innerHTML=m[1];"
+              "return;}if(!m){throw new Error('Syntax error, unrecognized expression: '+s);}}"
+              "if(location.hash){eskiJq(decodeURIComponent(location.hash));}</script>",
+    "icbag": "<a href='/detay'><span>Detay</span></a><div id=o></div><script>"
+             "document.addEventListener('click',function(e){e.preventDefault();"
+             "document.getElementById('o').innerHTML=decodeURIComponent(location.hash.slice(1));"
+             "});</script>",
+    "butce": "<script>window.addEventListener('message',function(e){var d=e.data||{};"
+             "function t(x){return String(x).replace(/[<>&\"']/g,'');}var o=document.body;"
+             "switch(d.type){case 'a1':o.title=t(d.v1);break;case 'a2':o.lang=t(d.v2);break;"
+             "case 'a3':o.id=t(d.v3);break;case 'a4':o.dir=t(d.v4);break;"
+             "case 'a5':o.className=t(d.v5);break;case 'a6':o.title=t(d.v6);break;"
+             "case 'a7':o.lang=t(d.v7);break;case 'a8':o.id=t(d.v8);break;}});"
+             "setTimeout(\"var z='\"+decodeURIComponent(location.hash.slice(1))+\"'\",0);</script>",
+    "yazma": "<script>window.addEventListener('message',function(e){var d=e.data||{};"
+             "if(d.action==='deleteAccount'){fetch('/api/sil',{method:'POST'});}"
+             "if(d.action==='sync'){fetch('/api/es',{method:'POST'});}"
+             "if(d.action==='goster'){document.body.innerHTML=d.icerik;}});</script>",
+    "gizle": "<script>%svar a=document.createElement('a');a.href='/giris?don='+p;"
+             "a.textContent='giris';document.body.appendChild(a);"
+             "var s=document.createElement('script');s.src='https://cdn'+p+'/lib.js';"
+             "document.body.appendChild(s);</script>" % _HASH,
+    "apitaban": "<div id=o></div><script>%sfetch(p+'/api/v1').then(function(r){return r.text();})"
+                ".then(function(b){document.getElementById('o').innerHTML=b;});</script>" % _HASH,
+    "urlnesne": "<div id=o></div><script>%sfetch(new URL(p,location.href))"
+                ".then(function(r){return r.text();})"
+                ".then(function(b){document.getElementById('o').innerHTML=b;});</script>" % _HASH,
+    "depojson": "<div id=o></div><script>var a=JSON.parse(localStorage.getItem('ayar')||'{}');"
+                "var v=localStorage.tema;if(v){document.getElementById('o').innerHTML=v;}</script>",
+    "depoalan": "<div id=o></div><script>var a=JSON.parse(localStorage.getItem('profil')||'{}');"
+                "if(a.ad){document.getElementById('o').innerHTML=a.ad;}</script>",
+    "guvenli": "<script>%svar a=document.createElement('a');"
+               "a.href='/ara?q='+encodeURIComponent(p);a.textContent='git';"
+               "document.body.appendChild(a);</script>" % _HASH,
+}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -46,6 +125,20 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        v = parse_qs(self.rfile.read(n).decode("utf-8", "replace"),
+                     keep_blank_values=True).get("q", [""])[0]
+        path = urlsplit(self.path).path
+        HITS[path] = HITS.get(path, 0) + 1
+        if path == "/tagpost":
+            if "<" not in v:
+                self._send("Invalid input, no tags", 400)
+                return
+            self._send("".join(_sanitize(v, ("img", "svg"))))
+        else:
+            self._send(_page("sabit"))
 
     def do_GET(self):
         parts = urlsplit(self.path)
@@ -76,6 +169,35 @@ class H(BaseHTTPRequestHandler):
                            % (_h.escape(k, True), _h.escape(x[0], True))
                            for k, x in parse_qs(parts.query, keep_blank_values=True).items())
             self._send(_page("<form>%s</form>" % rows))
+        elif parts.path.startswith("/dom/"):
+            self._send(_page(DOM_PAGES.get(parts.path[5:], "yok")))
+        elif parts.path == "/sizinti":
+            self._send(_page(
+                "<a href='/disari' target='_blank'><span>dis baglanti</span></a>"
+                "<a href='/ayni'><b>ic baglanti</b></a>"
+                "<form action='/gonder'><button><i>yolla</i></button></form>"
+                "<div onclick=\"window.open('/acilan')\">ac</div>"
+                "<div id=o></div><script>document.getElementById('o').textContent="
+                "decodeURIComponent(location.hash.slice(1));"
+                "document.getElementById('o').innerHTML=location.hash.slice(1)"
+                ".replace(/[<>&\"']/g,'');</script>"))
+        elif parts.path in ("/disari", "/acilan", "/ayni", "/gonder"):
+            self._send(_page("hedef"))
+        elif parts.path in ("/hiz", "/hizhep"):
+            if parts.path == "/hizhep" or HITS[parts.path] <= 2:
+                data = b"yavas"
+                self.send_response(429)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self._send(_page("tamam"))
+        elif parts.path in ("/cift", "/tekcoz"):
+            import html as _h
+            from urllib.parse import unquote as _u
+            safe = _h.escape(v, True)
+            self._send(_page("<div>%s</div>" % (_u(safe) if parts.path == "/cift" else safe)))
         elif parts.path == "/hep400":
             self._send("Bad request", 400)
         elif parts.path == "/yok":
@@ -229,3 +351,204 @@ def test_children_die_with_the_process_on_windows():
     out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid], capture_output=True,
                          text=True).stdout
     assert str(pid) not in out
+
+
+@NEEDS_PW
+def test_whole_fragment_and_query_reach_url_sinks(srv):
+    for k in ("/detay", "/api/sil", "/api/es"):
+        HITS.pop(k, None)
+    got = {}
+    with confirm.Engine(timeout=8.0) as eng:
+        for name in DOM_PAGES:
+            sep = "?" if name in ("assign", "svga") else "#"
+            url = "%s/dom/%s%s//example.org/yol" % (srv, name, sep)
+            eng.begin(url)
+            got[name] = [o for o in eng.taint_page(url) if o.get("verified")]
+            eng.end()
+    for name in DOM_PAGES:
+        if name in ("guvenli", "msgsiki", "depoguvenli"):
+            assert not got[name], got[name]
+        else:
+            assert got[name], name
+    assert not any(HITS.get(k) for k in ("/detay", "/api/sil", "/api/es")), HITS
+    assert any("setTimeout" in o["sinks"] for o in got["butce"]), got["butce"]
+    assert "goster" in got["yazma"][0]["note"]
+    assert got["depoalan"][0]["sources"] == ["localStorage:profil"]
+    assert "mesaj bicimi" in got["msgsekil"][0]["note"] and "exec" in got["msgsekil"][0]["note"]
+    assert "portal.example.gov" in got["msgorigin"][0]["note"]
+    assert got["depo"][0]["precondition"] == "stored-source"
+    assert got["depo"][0]["sources"] == ["localStorage:tercih"]
+    assert got["cerez"][0]["sources"] == ["cerez:tema"]
+    assert "xpars-origin.invalid" in got["srcalan"][0]["verified_payload"]
+    assert "xpars-origin.invalid" in got["fetch"][0]["verified_payload"]
+    assert got["winopen"][0]["verified_payload"].startswith("javascript:")
+
+
+@NEEDS_PW
+def test_clicks_never_follow_links_or_leave_windows_open(srv):
+    for k in ("/disari", "/acilan", "/ayni", "/gonder"):
+        HITS.pop(k, None)
+    with confirm.Engine(timeout=8.0) as eng:
+        url = srv + "/sizinti#deneme"
+        eng.begin(url)
+        eng.taint_page(url)
+        eng._run(lambda p: p.goto(url, wait_until="domcontentloaded"))
+        eng.end()
+        assert eng.ctx.pages == []
+    assert not any(HITS.get(k) for k in ("/disari", "/acilan", "/ayni", "/gonder")), HITS
+
+
+def test_template_payloads_follow_custom_delimiters():
+    from xpars import domtaint
+    std = domtaint.csti_payloads("M")
+    alt = domtaint.csti_payloads("M", wrap=("[[", "]]"))
+    assert len(alt) == len(std) and all(x.startswith("[[") and x.endswith("]]") for x in alt)
+    assert all(x.startswith("{{") for x in std)
+    assert all("{{" not in x for x in domtaint.csti_payloads("M", bare=True))
+
+
+def test_attacker_host_answers_only_the_marker_it_was_asked_for():
+    from xpars import domtaint
+    assert domtaint.attacker_js("https://xpars-origin.invalid/xqabc123defqx.js") == (
+        "application/javascript", "alert(/xqabc123defqx/.source)")
+    assert domtaint.attacker_js("https://cdn.xpars-origin.invalid/xqabc123defqx.js?/lib.js")
+    assert domtaint.attacker_js("https://xpars-origin.invalid/xqabc123defqx.html", "fetch")[0] \
+        == "text/html"
+    assert domtaint.attacker_js("https://example.org/xqabc123defqx.js") is None
+    assert domtaint.attacker_js("https://xpars-origin.invalid.evil.example/xqabc123defqx.js") is None
+    assert domtaint.attacker_js("https://xpars-origin.invalid/xqabc123defqx.js", "document") is None
+
+
+def test_rate_limit_is_waited_out_instead_of_read_as_a_block(srv):
+    HITS.pop("/hiz", None)
+    c = http.Client(timeout=5, retries=0, adapt=False)
+    t0 = time.monotonic()
+    r = c.get(srv + "/hiz")
+    assert r.status_code == 200 and HITS["/hiz"] == 3
+    assert time.monotonic() - t0 >= 1.9
+    assert c.rate_waited >= 2.0
+
+
+def test_permanent_rate_limit_stops_costing_time(srv):
+    HITS.pop("/hizhep", None)
+    c = http.Client(timeout=5, retries=0, adapt=False, rate_waits=(0.05, 0.05))
+    c.get(srv + "/hizhep")
+    c.get(srv + "/hizhep")
+    n = HITS["/hizhep"]
+    assert n == 6
+    t0 = time.monotonic()
+    assert c.get(srv + "/hizhep").status_code == 429
+    assert HITS["/hizhep"] == n + 1 and time.monotonic() - t0 < 1.5
+
+
+@NEEDS_PW
+def test_double_decoded_payload_fires_in_the_browser(srv):
+    hit = _scan(srv + "/cift?q=1")["findings"]
+    safe = _scan(srv + "/tekcoz?q=1")["findings"]
+    confirm.run(hit + safe, [])
+    assert hit and hit[0].get("verified"), hit
+    assert "%3C" in hit[0]["verified_payload"].upper() or "%253C" in hit[0]["verified_payload"]
+    assert not any(f.get("verified") for f in safe)
+
+
+def test_message_shapes_and_origins_are_read_from_the_handler():
+    from xpars import domtaint
+    src = ["function(e){switch(e.data.type){case 'render':el.innerHTML=e.data.markup;break;}}"]
+    shapes = domtaint.mine_msg_shapes(src)
+    assert any(sh.get("type") == "render" and sh.get("markup") == domtaint.MSG_SLOT
+               for sh in shapes)
+    assert domtaint.fill_shape(shapes[-1], "P")["markup"] == "P"
+    assert domtaint.mine_msg_shapes([]) == []
+    assert domtaint.mine_handler_hosts(
+        "var r=/https?:\\/\\/www.example.org/; if(m.origin.match(r)){}") == ["www.example.org"]
+    assert domtaint.mine_handler_hosts("var a='cdn.example.org'; document.write(a)") == []
+
+
+def test_storage_and_cookie_names_come_from_the_page():
+    from xpars import domtaint
+    info = {"l": ["a"], "e": [], "c": ["oturum"], "cread": True,
+            "text": "x=localStorage.tema; y=sessionStorage['sepet']; z=readCookie('dil');"
+                    "localStorage.setItem('k', 1); localStorage.getItem('g'); oku('renk')"}
+    keys = domtaint.store_keys(info)
+    assert keys["l"] == ["a", "tema", "g"] and keys["e"] == ["sepet"]
+    assert keys["c"][:2] == ["oturum", "dil"] and "renk" in keys["c"]
+    info["cread"] = False
+    assert domtaint.store_keys(info)["c"] == ["oturum", "dil"]
+    assert domtaint.store_keys({"l": [], "e": [], "c": ["x"], "cread": False, "text": ""})["c"] == []
+
+
+def test_tag_only_inputs_are_found_in_post_forms_too(srv):
+    c = http.Client(timeout=5)
+    found, _ = scanner.scan_form(c, srv + "/tagpost", ["q", "diger"],
+                                 payloads_list=payloads.DEFAULT)
+    assert [f["param"] for f in found] == ["q"] and found[0]["how"] == "tag-probe"
+    assert found[0]["method"] == "POST"
+    HITS.pop("/olupost", None)
+    found, _ = scanner.scan_form(c, srv + "/olupost", ["q"], payloads_list=payloads.DEFAULT)
+    assert not found
+    n = HITS["/olupost"]
+    saved = scanner._tag_mode
+    scanner._tag_mode = lambda *a, **k: None
+    try:
+        HITS.pop("/olupost", None)
+        scanner.scan_form(c, srv + "/olupost", ["q"], payloads_list=payloads.DEFAULT)
+    finally:
+        scanner._tag_mode = saved
+    assert n - HITS["/olupost"] == 1
+
+
+def test_selector_errors_get_markup_payloads_not_script_breakouts():
+    from xpars import domtaint
+    pl = domtaint.exploit_payloads(
+        "pageerror", "Syntax error, unrecognized expression: #xtabch1z&q=1", "xtabch1z", "M")
+    assert len(pl) == 2 and all(p.startswith("<") for p in pl)
+    assert len(domtaint.exploit_payloads("pageerror", "xtabch1z is not defined",
+                                         "xtabch1z", "M")) >= 5
+
+
+def test_rate_limit_patience_returns_after_the_host_recovers(srv):
+    c = http.Client(timeout=5, retries=0, adapt=False, rate_waits=(0.05,))
+    for _ in range(2):
+        c.get(srv + "/hizhep")
+    assert c._rate_giveup["127.0.0.1"] == 2
+    for _ in range(http.RATE_CALM):
+        c.get(srv + "/yok")
+    assert c._rate_giveup["127.0.0.1"] == 0
+
+
+def test_markup_inside_comments_and_scripts_is_not_an_open_tag():
+    assert _ctx("<!-- <a href=\"x --><div>%s</div>") == "html"
+    assert _ctx("<style>a[href=\"x]{}</style><p>%s</p>") == "html"
+    assert _ctx("<script>var t='<a href=\"';</script><p>%s</p>") == "html"
+    assert _ctx("<a title=\"x > y\" data-v='%s'>") == "attribute"
+
+
+def test_destructive_message_actions_are_never_sent():
+    from xpars import domtaint
+    shapes = domtaint.mine_msg_shapes(
+        ["function(e){if(e.data.action==='deleteAccount'){x()} if(e.data.action==='show'){y()}"
+         " switch(e.data.type){case 'logout':z();break;case 'render':w();}}"])
+    vals = {v for sh in shapes for v in sh.values() if v != domtaint.MSG_SLOT}
+    assert vals == {"show", "render"}
+
+
+def test_attacker_host_answers_any_path_shape_and_never_reaches_dns():
+    from xpars import domtaint
+    for u in ("https://xpars-origin.invalid/xq0123456789qx.html/api/v1",
+              "https://xpars-origin.invalid:8080/xq0123456789qx.js/lib.js",
+              "https://cdn.xpars-origin.invalid/xq0123456789qx.js?/lib.js&v=2"):
+        assert domtaint.attacker_js(u, "script")[1] == "alert(/xq0123456789qx/.source)", u
+    assert domtaint.ATTACKER_ANY_RE.match("https://xpars-origin.invalid/baska")
+    assert not domtaint.ATTACKER_ANY_RE.match("https://xpars-origin.invalid.example.org/x")
+
+
+def test_json_valued_storage_keeps_its_shape():
+    from xpars import domtaint
+    tpl = domtaint.store_template('{"ad":"x","n":3,"ic":{"renk":"k"}}', [], {}, "l", "profil")
+    assert domtaint.store_value(tpl, "C") == '{"ad": "C", "n": 3, "ic": {"renk": "C"}}'
+    info = {"text": "var a=JSON.parse(localStorage.getItem('profil')||'{}'); a.ad"}
+    tpl = domtaint.store_template(None, ["ad"], info, "l", "profil")
+    assert domtaint.store_value(tpl, "C") == '{"ad": "C"}'
+    assert domtaint.store_value(domtaint.store_template(None, ["ad"], info, "l", "tema"), "C") == "C"
+    assert domtaint.parse_error("pageerror", "Unexpected token 'x', \"xt1\" is not valid JSON")
+    assert not domtaint.parse_error("pageerror", "xt1 is not defined")

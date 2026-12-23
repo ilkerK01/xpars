@@ -345,6 +345,29 @@ _INIT_SCRIPT = r"""
 _TRIGGER_JS = r"""
 (mk) => {
   try { window.__xdphase = 'interaction'; } catch(e){}
+  try {
+    if (!window.__xdguard) {
+      window.__xdguard = 1;
+      const real = (h) => { h = (h || '').trim().toLowerCase();
+        return h !== '' && h.indexOf('javascript:') !== 0 && h.charAt(0) !== '#'; };
+      window.addEventListener('click', (e) => {
+        try {
+          const t = e.target;
+          const a = t && t.closest ? t.closest('a[href],area[href]') : null;
+          if (a && real(a.getAttribute('href') || a.getAttribute('xlink:href'))) e.preventDefault();
+        } catch(x){}
+      }, false);
+      window.addEventListener('submit', (e) => {
+        try {
+          const f = e.target;
+          const act = (f && f.getAttribute ? (f.getAttribute('action') || '') : '').trim().toLowerCase();
+          const sb = e.submitter;
+          const fa = (sb && sb.getAttribute ? (sb.getAttribute('formaction') || '') : '').trim().toLowerCase();
+          if (act.indexOf('javascript:') !== 0 && fa.indexOf('javascript:') !== 0) e.preventDefault();
+        } catch(x){}
+      }, false);
+    }
+  } catch(e){}
   const DENY = /(delete|remove|destroy|logout|log out|log-out|sign ?out|unsubscribe|deactivate|cancel|purchase|checkout|\bbuy\b|\bpay\b|payment|transfer|submit|\bsend\b|approve|reject|\bsil\b|kald[iı]r|[çc][iı]k[iı][sş]|g[öo]nder|onayla|iptal|sat[iı]n al|[öo]deme)/i;
   const denied = (el) => {
     try {
@@ -390,7 +413,13 @@ _TRIGGER_JS = r"""
       try {
         let navRisk = false;
         const tn2 = (el.tagName || '').toLowerCase();
-        if (tn2 === 'a' || tn2 === 'area') {
+        let host = null;
+        try {
+          host = el.closest ? el.closest('a[href],area[href],button,input[type=submit],input[type=image]') : null;
+        } catch(e){}
+        if (host && host !== el && denied(host)) {
+          navRisk = true;
+        } else if (tn2 === 'a' || tn2 === 'area') {
           const h = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').trim().toLowerCase();
           navRisk = h !== '' && h.indexOf('javascript:') !== 0 && h.charAt(0) !== '#';
           if (!navRisk && !dn && typeof el.click !== 'function' && h.indexOf('javascript:') === 0)
@@ -432,6 +461,9 @@ _TRIGGER_JS = r"""
 }
 """
 
+STORE_SAME_MAX = 3
+MSG_SHAPE_HITS = 3
+READ_METHODS = ("GET", "HEAD", "OPTIONS")
 _NG_SYMBOLS_JS = r"""
 () => {
   try {
@@ -503,6 +535,13 @@ class Engine:
         self._label = None
         self._tag = "xpars" + secrets.token_hex(6)
         self._tick = None
+        self._pop_pages = []
+        self._read_only = False
+        self.n_write_blocked = 0
+        self._store_seen = {}
+        self._store_info = None
+        self._making = False
+        self.n_popup_blocked = 0
         self._killed = False
         self._lost = False
         self._stop = threading.Event()
@@ -552,7 +591,11 @@ class Engine:
             except Exception:
                 pass
         try:
-            self.ctx.route(domtaint.ATTACKER_JS_RE, self._attacker_route)
+            self.ctx.route(domtaint.ATTACKER_ANY_RE, self._attacker_route)
+        except Exception:
+            pass
+        try:
+            self.ctx.on("page", self._on_ctx_page)
         except Exception:
             pass
         self.ctx.set_default_navigation_timeout(int(self.timeout * 1000))
@@ -586,8 +629,21 @@ class Engine:
                     and not rq.url.startswith("data:"):
                 route.abort()
                 return
-            if self.min_gap and rq.url.startswith("http") and rq.is_navigation_request():
-                self._pace()
+            if self._read_only and rq.method not in READ_METHODS:
+                self.n_write_blocked += 1
+                route.abort()
+                return
+            if rq.url.startswith("http") and rq.is_navigation_request():
+                try:
+                    owner = rq.frame.page
+                except Exception:
+                    owner = None
+                if owner is None or owner in self._pop_pages:
+                    self.n_popup_blocked += 1
+                    route.abort()
+                    return
+                if self.min_gap:
+                    self._pace()
             if self._rcache is not None and self._rcache.serve(route):
                 return
         except Exception:
@@ -659,7 +715,12 @@ class Engine:
     def _new_page(self):
         if self._tick is not None:
             self._tick = time.monotonic()
-        page = self.ctx.new_page()
+        self._sweep_popups()
+        self._making = True
+        try:
+            page = self.ctx.new_page()
+        finally:
+            self._making = False
         runlog.get().watch_page(page)
         try:
             page.on("crash", self._on_crash)
@@ -671,6 +732,22 @@ class Engine:
             except Exception:
                 pass
         return page
+
+    def _on_ctx_page(self, page):
+        if not getattr(self, "_making", False):
+            self._pop_pages.append(page)
+
+    def _sweep_popups(self, keep=()):
+        left = []
+        for pp in self._pop_pages:
+            if pp in keep:
+                left.append(pp)
+                continue
+            try:
+                pp.close()
+            except Exception:
+                pass
+        self._pop_pages[:] = left
 
     def _on_crash(self, *_):
         self._crashed = True
@@ -721,7 +798,7 @@ class Engine:
         page.on("response", _on_resp)
         seen_idx = {}
         pops = []
-        page.on("popup", lambda pp: pops.append(pp) if len(pops) < 4 else None)
+        page.on("popup", lambda pp: pops.append(pp))
         ctx_dialog = _mk_handler(msgs)
         try:
             self.ctx.on("dialog", ctx_dialog)
@@ -733,7 +810,7 @@ class Engine:
                 frames = list(page.frames)
             except Exception:
                 frames = [page.main_frame]
-            for pp in pops:
+            for pp in pops[:4]:
                 try:
                     frames.extend(pp.frames)
                 except Exception:
@@ -793,15 +870,11 @@ class Engine:
                     self.ctx.remove_listener("dialog", ctx_dialog)
                 except Exception:
                     pass
-            for pp in pops:
-                try:
-                    pp.close()
-                except Exception:
-                    pass
             try:
                 page.close()
             except Exception:
                 pass
+            self._sweep_popups()
         return msgs
 
     @staticmethod
@@ -1166,6 +1239,44 @@ class Engine:
             except Exception:
                 pass
 
+    def _msg_followup(self, page, plan, url, origins, suffix):
+        try:
+            srcs = page.evaluate("() => (window.__xtm || []).concat(typeof window.onmessage"
+                                 " === 'function' ? [String(window.onmessage).slice(0, 8000)]"
+                                 " : [])")
+        except Exception:
+            srcs = []
+        if not srcs:
+            self._shapes = []
+            return
+        text = "\n".join(srcs)
+        more = [og for og in domtaint.msg_origins(url, domtaint.mine_handler_hosts(
+            text, page_text="\n".join((getattr(self, "_obs_scripts", None) or {}).values())
+            [:600000]))
+                if og not in origins]
+        shapes = domtaint.mine_msg_shapes(srcs)
+        self._shapes = shapes
+        raw = []
+        for og in (list(origins[:1]) + more)[:2]:
+            for i, sh in enumerate(shapes):
+                c = plan.canary("m", "sekil%d|%s" % (i, og)) + suffix
+                c2 = plan.canary("m", "sekilj%d|%s" % (i, og)) + suffix
+                raw.append([domtaint.fill_shape(sh, c), og])
+                raw.append([json.dumps(domtaint.fill_shape(sh, c2)), og])
+        if raw:
+            self._read_only = True
+            try:
+                page.evaluate(domtaint.MSG_RAW_JS, raw)
+                page.wait_for_timeout(300)
+            finally:
+                self._read_only = False
+        if more:
+            items = [[plan.canary("m", "string|" + og) + suffix,
+                      plan.canary("m", "object|" + og) + suffix, og] for og in more]
+            page.evaluate(domtaint.MSG_JS, items)
+        if more or raw:
+            page.wait_for_timeout(300)
+
     def _observe(self, url, names, common=True, suffix="", hints=None):
         plan = domtaint.Plan(url, names, common=common)
         if suffix:
@@ -1193,11 +1304,32 @@ class Engine:
             except Exception:
                 pass
 
+        scr = {}
+
+        def on_script(r):
+            try:
+                rq = r.request
+                if rq.resource_type != "script" or r.status != 200 or len(scr) >= 15:
+                    return
+                hd = r.headers
+                if "no-store" not in (hd.get("cache-control") or "").lower() \
+                        and "cookie" not in (hd.get("vary") or "").lower() \
+                        and self._rcache is not None:
+                    return
+                body = r.body()
+                if len(body) <= 300000:
+                    scr[rq.url] = body.decode("utf-8", "replace")
+            except Exception:
+                pass
+
         try:
             page.add_init_script(domtaint.hook_script(plan.prefix))
             page.on("console", lambda m: cons.append(m.text) if "__xt" in (m.text or "") else None)
             page.on("pageerror", lambda e: errs.append(str(e)))
             page.on("dialog", lambda d: _safe_dismiss(d))
+            if not suffix:
+                page.on("response", on_script)
+                self._obs_scripts = scr
             page.goto("about:blank")
             page.evaluate("(v)=>{window.name=v;}", cname)
             page.on("request", on_req)
@@ -1206,7 +1338,16 @@ class Engine:
                 status = resp.status if resp is not None else 0
             except Exception:
                 status = 0
+            if not suffix:
+                try:
+                    scr["\x00belge"] = (resp.text() or "")[:400000] if resp is not None else ""
+                except Exception:
+                    pass
             self._settle(page, self.dom_wait)
+            try:
+                self._msg_followup(page, plan, url, origins, suffix)
+            except Exception:
+                pass
             try:
                 page.evaluate(domtaint.MSG_JS, items)
                 page.wait_for_timeout(300)
@@ -1229,6 +1370,11 @@ class Engine:
                 except Exception:
                     pass
             self._collect(page, vals, seen_names)
+            if not suffix:
+                try:
+                    self._store_info = page.evaluate(domtaint.STORE_INFO_JS)
+                except Exception:
+                    self._store_info = None
             try:
                 refflag = bool(page.evaluate("() => !!window.__xtref"))
             except Exception:
@@ -1304,6 +1450,71 @@ class Engine:
         recs = domtaint.records(vals, cons)
         return domtaint.hits_from(plan, recs, navs, errs, target)
 
+    def _store_plan(self, url):
+        info = getattr(self, "_store_info", None)
+        if not info:
+            return None
+        texts = []
+        if self._rcache is not None:
+            for src in (info.get("srcs") or [])[:40]:
+                hit = self._rcache.items.get(src)
+                if hit is not None:
+                    try:
+                        texts.append(hit[2][:200000].decode("utf-8", "replace"))
+                    except Exception:
+                        pass
+        texts.extend((getattr(self, "_obs_scripts", None) or {}).values())
+        keys = domtaint.store_keys(info, texts)
+        if not any(keys.values()):
+            return None
+        shape = re.sub(r"\"[^\"\n]*\"|'[^'\n]*'|\d+", "", (info.get("text") or "")[:60000])
+        sig = ((urlsplit(url).hostname or ""),
+               tuple(sorted((k, n) for k, v in keys.items() for n in v)),
+               tuple(sorted(x.split("?")[0] for x in (info.get("srcs") or []))),
+               hash(shape))
+        seen = self._store_seen
+        seen[sig] = seen.get(sig, 0) + 1
+        if seen[sig] > STORE_SAME_MAX:
+            return None
+        return keys
+
+    def _observe_stored(self, url, keys):
+        plan = domtaint.Plan(url, [], common=False)
+        info = getattr(self, "_store_info", None) or {}
+        vals = info.get("vals") or {}
+        props = domtaint.json_props("\n".join(
+            [info.get("text") or ""] + list((getattr(self, "_obs_scripts", None) or {}).values())))
+        shapes = {}
+        spec = {}
+        for k, v in keys.items():
+            for n in v:
+                c = plan.canary(k, n)
+                tpl = domtaint.store_template((vals.get(k) or {}).get(n), props, info, k, n)
+                shapes[(k, n)] = tpl
+                spec.setdefault(k, {})[n] = domtaint.store_value(tpl, c)
+        self._store_shapes = shapes
+        cons, errs, vals, names = [], [], [], []
+        page = self._new_page()
+        target = url
+        try:
+            page.add_init_script(domtaint.hook_script(plan.prefix))
+            page.add_init_script(domtaint.store_script(spec))
+            page.on("console", lambda m: cons.append(m.text) if "__xt" in (m.text or "") else None)
+            page.on("pageerror", lambda e: errs.append(str(e)))
+            page.on("dialog", lambda d: _safe_dismiss(d))
+            page.goto(target, wait_until="domcontentloaded")
+            self._settle(page, self.dom_wait)
+            self._collect(page, vals, names)
+        except Exception:
+            pass
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+        recs = domtaint.records(vals, cons)
+        return domtaint.hits_from(plan, recs, [], errs, target)
+
     def _exploit_nav(self, url, source, payload):
         kind, name = source
         w = self.dom_wait
@@ -1313,13 +1524,33 @@ class Engine:
                              hashnav=(kind in ("h", "k")), wait=w)
         if kind == "w":
             return self._dom_inject(url, "name", payload)
+        if kind in ("l", "e", "c"):
+            tpl = (getattr(self, "_store_shapes", None) or {}).get((kind, name))
+            script = domtaint.store_script({kind: {name: domtaint.store_value(tpl, payload)}})
+
+            def nav(p):
+                p.add_init_script(script)
+                p.goto(url, wait_until="domcontentloaded")
+            return self._run(nav, wait=w)
         if kind == "m":
             og = _msg_origin(url, name)
             obj = name.startswith("object")
+            sm = re.match(r"sekil(j?)(\d+)\|", name)
+            shapes = getattr(self, "_shapes", None) or []
 
             def nav(p):
                 p.goto(url, wait_until="domcontentloaded")
                 p.wait_for_timeout(250)
+                if sm and int(sm.group(2)) < len(shapes):
+                    val = domtaint.fill_shape(shapes[int(sm.group(2))], payload)
+                    self._read_only = True
+                    try:
+                        p.evaluate(domtaint.MSG_RAW_JS,
+                                   [[json.dumps(val) if sm.group(1) else val, og]])
+                        p.wait_for_timeout(300)
+                    finally:
+                        self._read_only = False
+                    return
                 p.evaluate(domtaint.MSG_JS, [[None if obj else payload,
                                               payload if obj else None, og]])
             return self._run(nav, wait=w)
@@ -1384,8 +1615,16 @@ class Engine:
                 sec = []
             seen_k = {(h["sink"], h["source"]) for h in hits}
             hits = hits + [h for h in sec if (h["sink"], h["source"]) not in seen_k]
+        try:
+            skeys = self._store_plan(page_url)
+            st_hits = self._observe_stored(page_url, skeys) if skeys else []
+        except Exception:
+            st_hits = []
+        if st_hits:
+            seen_k = {(h["sink"], h["source"]) for h in hits}
+            hits = hits + [h for h in st_hits if (h["sink"], h["source"]) not in seen_k]
         html_hits = [h for h in hits if domtaint.sink_class(h["sink"]) == "html"
-                     and h["source"][0] not in ("p", "r")]
+                     and h["source"][0] not in ("p", "r", "l", "e", "c")]
         esc = {}
         if len(html_hits) >= 2:
             esc = self._escape_probe(page_url, names, common, hints)
@@ -1404,6 +1643,7 @@ class Engine:
         done_sinks = set()
         skipped = 0
         n_exp = 0
+        n_shape = 0
         trace = {"durum": self._obs_status, "akis": len(hits), "yeni_ad": len(extra),
                  "framework": bool(framework), "akislar": []}
         self._last_trace = trace
@@ -1421,17 +1661,28 @@ class Engine:
             if h["sink"] in done_sinks:
                 th["sonuc"] = "sink-zaten-dogrulandi"
                 continue
-            key = (domtaint.sink_class(h["sink"]), src)
+            if domtaint.parse_error(h["sink"], h.get("snippet")):
+                th["sonuc"] = "ayristirma-hatasi"
+                continue
+            shaped = src[0] == "m" and str(src[1]).startswith("sekil")
+            key = (domtaint.sink_class(h["sink"]), domtaint.payload_family(h["sink"]), src)
+            if domtaint.selector_error(h["sink"], h.get("snippet")):
+                key = ("selector", src[0])
+            elif shaped:
+                key = ("sekil", h["sink"])
             if key in tried:
                 th["sonuc"] = "ayni-sinif-kaynak-denendi"
                 continue
-            if n_exp >= max_hits:
+            if (n_shape >= MSG_SHAPE_HITS) if shaped else (n_exp >= max_hits):
                 skipped += 1
                 th["sonuc"] = "sinir-asildi"
                 continue
             th["sonuc"] = "tetiklenmedi"
             tried.add(key)
-            n_exp += 1
+            if shaped:
+                n_shape += 1
+            else:
+                n_exp += 1
             m = new_marker()
             lead = {"url": page_url, "how": "dom-runtime-taint", "sources": [_src_label(src)],
                     "sinks": [h["sink"]], "snippet": h.get("snippet", "")[:200],
@@ -1461,12 +1712,26 @@ class Engine:
                                      "bir elemana tiklama)")
                     if src[0] == "m":
                         og = _msg_origin(page_url, src[1])
+                        sm = re.match(r"sekil(j?)(\d+)\|", str(src[1]))
+                        shp = getattr(self, "_shapes", None) or []
+                        if sm and int(sm.group(2)) < len(shp):
+                            notes.append("mesaj bicimi%s: %s" % (
+                                " (JSON metni olarak)" if sm.group(1) else "",
+                                json.dumps(domtaint.fill_shape(shp[int(sm.group(2))],
+                                                               "PAYLOAD"))[:400]))
                         notes.append("postMessage kaynakli: saldirgan sayfanin bu sayfayi "
                                      "cerceveleyebilmesi ya da window.open ile acabilmesi "
                                      "gerekir; kabul edilen origin: %s" % og)
                     elif src[0] == "w":
                         notes.append("window.name kaynakli: saldirgan sayfa hedefi isimli "
                                      "pencerede acar")
+                    elif src[0] in ("l", "e", "c"):
+                        lead["severity"] = "medium"
+                        lead["precondition"] = "stored-source"
+                        notes.append("%s kaynakli: tek basina URL ile tetiklenmez; saldirganin "
+                                     "bu degeri yazabilmesi gerekir (ayni origin'de baska bir "
+                                     "enjeksiyon, alt alan adindan cerez yazma ya da degeri "
+                                     "URL'den dolduran baska bir sayfa)" % _src_label(src))
                     elif src[0] == "r":
                         notes.append("document.referrer kaynakli: saldirgan sayfa "
                                      "<meta name=referrer content=unsafe-url> ile "
@@ -1628,6 +1893,8 @@ def _src_label(src):
             "h": "location.hash", "k": "location.hash:" + str(name),
             "s": "location.search",
             "w": "window.name", "p": "location.pathname", "r": "document.referrer",
+            "l": "localStorage:%s" % name, "e": "sessionStorage:%s" % name,
+            "c": "cerez:%s" % name,
             "m": "postMessage:" + str(name).split("|")[0]}.get(kind, str(src))
 
 
@@ -1636,6 +1903,7 @@ VERIFY_METHODS = ("GET", "CSTI-GET", "PATH", "POST", "POST-JSON", "GRAPHQL",
 
 
 _TAINT_COVERED = ("search", "hash", "name", "message", "path", "referrer")
+_TAINT_STORED = ("storage", "cookie")
 
 
 def _pick_pages(pages, per_host):
@@ -2296,7 +2564,8 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             dp = urlsplit(d.get("url") or "")
             path = (dp.hostname, dp.path)
             kinds = _dom_kinds(d.get("sources", []))
-            if path in tainted and all(k in _TAINT_COVERED for k in kinds):
+            if path in tainted and all(k in _TAINT_COVERED or k in _TAINT_STORED
+                                       for k in kinds):
                 d["superseded"] = True
                 continue
             if not kinds:

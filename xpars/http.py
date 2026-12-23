@@ -33,6 +33,27 @@ def stealth_profile(level):
     return {"rps": 0.0, "delay": 0.0, "jitter": 0.0}
 
 
+RATE_WAITS = (1.0, 2.0, 5.0, 15.0)
+RATE_MAX_WAIT = 60.0
+RATE_GIVEUPS = 2
+RATE_CALM = 5
+
+
+def _rate_hint(resp):
+    ra = (resp.headers.get("Retry-After") or "").strip()
+    if not ra:
+        return None
+    try:
+        return max(0.0, float(ra))
+    except Exception:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        return max(0.0, parsedate_to_datetime(ra).timestamp() - time.time())
+    except Exception:
+        return None
+
+
 def _retry_after(resp, attempt):
     ra = resp.headers.get("Retry-After")
     if ra:
@@ -47,7 +68,7 @@ class Client:
     def __init__(self, timeout=10.0, delay=0.0, headers=None, cookie=None,
                  user_agent=None, retries=2, proxy=None, verify=True,
                  max_bytes=MAX_BYTES, rps=0.0, verbose=False, logpath=None,
-                 jitter=0.0, cookies=None, max_rps=0.0, adapt=True):
+                 jitter=0.0, cookies=None, max_rps=0.0, adapt=True, rate_waits=RATE_WAITS):
         self.timeout = timeout
         self.delay = delay
         self.jitter = jitter
@@ -70,6 +91,11 @@ class Client:
         self._scale = {}
         self._streak = {}
         self._last_block = {}
+        self.rate_waits = tuple(rate_waits or ())
+        self._cool = {}
+        self._rate_giveup = {}
+        self._rate_calm = {}
+        self.rate_waited = 0.0
         self._rlock = threading.Lock()
         self.session = requests.Session()
         self.session.headers["User-Agent"] = user_agent or DEFAULT_UA
@@ -145,16 +171,55 @@ class Client:
         while True:
             with self._rlock:
                 gap = self._host_interval(host)
-                if gap <= 0 and self.global_interval <= 0:
-                    return
                 now = time.monotonic()
+                cool = self._cool.get(host, 0.0) - now
+                if gap <= 0 and self.global_interval <= 0 and cool <= 0:
+                    return
                 wait = max(gap - (now - self._host_last.get(host, -1e9)),
-                           self.global_interval - (now - self._global_last))
+                           self.global_interval - (now - self._global_last), cool)
                 if wait <= 0:
                     self._host_last[host] = now
                     self._global_last = now
                     return
             time.sleep(wait)
+
+    def _rate_wait(self, url, resp, n):
+        try:
+            host = urlsplit(url).hostname or ""
+        except Exception:
+            host = ""
+        with self._rlock:
+            if self._rate_giveup.get(host, 0) >= RATE_GIVEUPS:
+                return None
+            if n >= len(self.rate_waits):
+                self._rate_giveup[host] = self._rate_giveup.get(host, 0) + 1
+                self._rate_calm[host] = 0
+                return None
+            hint = _rate_hint(resp)
+            wait = self.rate_waits[n] if hint is None else max(hint, self.rate_waits[n])
+            wait = min(RATE_MAX_WAIT, wait)
+            now = time.monotonic()
+            if self._cool.get(host, 0.0) < now + wait:
+                self._cool[host] = now + wait
+            self.rate_waited += wait
+        runlog.get().event("hiz-siniri-bekleme", host=host, sn=round(wait, 1), deneme=n + 1)
+        return wait
+
+    def _rate_ok(self, url, waited=False):
+        if not self._rate_giveup:
+            return
+        try:
+            host = urlsplit(url).hostname or ""
+        except Exception:
+            return
+        with self._rlock:
+            if not self._rate_giveup.get(host):
+                return
+            calm = self._rate_calm.get(host, 0) + 1
+            if waited or calm >= RATE_CALM:
+                self._rate_giveup[host] = 0
+                calm = 0
+            self._rate_calm[host] = calm
 
     def _adapt(self, url, status, resp=None):
         if not self.adapt:
@@ -202,7 +267,10 @@ class Client:
     def request(self, method, url, data=None, json=None, headers=None, files=None,
                 cookies=None):
         last = None
-        for attempt in range(self.retries + 1):
+        attempt = -1
+        waits = 0
+        while attempt < self.retries:
+            attempt += 1
             self._throttle(url)
             t0 = time.monotonic()
             try:
@@ -216,7 +284,21 @@ class Client:
                 self._log(method, url, "err: " + type(exc).__name__, t0)
                 self._adapt(url, None)
                 continue
-            if resp.status_code in (429, 502, 503, 504) and attempt < self.retries:
+            if resp.status_code == 429:
+                if self._rate_wait(url, resp, waits) is not None:
+                    waits += 1
+                    attempt -= 1
+                    self._adapt(url, 429)
+                    self._log(method, url, "429 bekle", t0)
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    last = resp
+                    continue
+            else:
+                self._rate_ok(url, bool(waits))
+            if resp.status_code in (502, 503, 504) and attempt < self.retries:
                 self._adapt(url, resp.status_code)
                 wait = _retry_after(resp, attempt)
                 self._log(method, url, "%d retry" % resp.status_code, t0)

@@ -179,7 +179,7 @@ def test_global_cap_off_by_default(srv, rec):
 
 def test_retry_goes_through_throttle(srv, rec):
     _H.codes = {"/r": 429}
-    c = http.Client(rps=0, retries=2, adapt=False)
+    c = http.Client(rps=0, retries=2, adapt=False, rate_waits=(0.01, 0.01))
     seen = []
     orig = c._throttle
     c._throttle = lambda url: (seen.append(url), orig(url))

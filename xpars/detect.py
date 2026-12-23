@@ -189,6 +189,17 @@ _TAG_SCAN = 4000
 
 def _open_tag_start(text, idx):
     i = max(0, idx - _TAG_SCAN)
+    low = text[i:idx].lower()
+    if low.rfind("<!--") > low.rfind("-->"):
+        return -1
+    for opener, closer in (("<script", "</script"), ("<style", "</style")):
+        j = low.rfind(opener)
+        if j > low.rfind(closer):
+            return -1 if _tag_end(text, i + j, idx) >= 0 else i + j
+    for closer in ("-->", "</script", "</style"):
+        j = low.rfind(closer)
+        if j >= 0:
+            i = max(i, idx - len(low) + j + len(closer))
     while True:
         i = text.find("<", i, idx)
         if i < 0:
