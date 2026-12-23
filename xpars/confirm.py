@@ -209,7 +209,7 @@ def _payloads_for(context: str, m: str) -> list[str]:
         "{{_openBlock.constructor('%s')()}}" % a2,
         "${%s}" % a,
         "#{%s}" % a,
-    ]
+    ] + [p for p in domtaint.csti_payloads(m)[6:]]
     table = {
         "html": html,
         "json_reflection": html,
@@ -306,7 +306,13 @@ def _dom_kinds(sources) -> list[str]:
 _INIT_SCRIPT = r"""
 (() => {
   window.__xd = window.__xd || [];
-  const rec = (t, m) => { try { window.__xd.push({type: t, message: String(m), phase: window.__xdphase || 'auto'}); } catch(e){} };
+  const rec = (t, m) => {
+    try { window.__xd.push({type: t, message: String(m), phase: window.__xdphase || 'auto'}); } catch(e){}
+    try {
+      const op = window.opener;
+      if (op && op !== window && op.__xd) op.__xd.push({type: t, message: String(m), phase: op.__xdphase || 'auto'});
+    } catch(e){}
+  };
   try { window.__xdphase = 'auto'; } catch(e){}
   try {
     window.__xdt = 0;
@@ -332,6 +338,7 @@ _INIT_SCRIPT = r"""
     };
   } catch(e){}
   try { Object.defineProperty(navigator, 'webdriver', {get:()=>false, configurable:true}); } catch(e){}
+  try { window.print = function(){}; } catch(e){}
 })();
 """
 
@@ -384,8 +391,10 @@ _TRIGGER_JS = r"""
         let navRisk = false;
         const tn2 = (el.tagName || '').toLowerCase();
         if (tn2 === 'a' || tn2 === 'area') {
-          const h = (el.getAttribute('href') || '').trim().toLowerCase();
+          const h = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').trim().toLowerCase();
           navRisk = h !== '' && h.indexOf('javascript:') !== 0 && h.charAt(0) !== '#';
+          if (!navRisk && !dn && typeof el.click !== 'function' && h.indexOf('javascript:') === 0)
+            el.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
         } else if (tn2 === 'button') {
           const ty = (el.getAttribute('type') || '').toLowerCase();
           navRisk = ty !== 'button' && !!el.form;
@@ -423,6 +432,16 @@ _TRIGGER_JS = r"""
 }
 """
 
+_NG_SYMBOLS_JS = r"""
+() => {
+  try {
+    const h = document.documentElement.outerHTML;
+    const a = /startSymbol\(\s*['"]([^'"]{1,6})['"]/.exec(h);
+    const b = /endSymbol\(\s*['"]([^'"]{1,6})['"]/.exec(h);
+    return (a && b) ? [a[1], b[1]] : null;
+  } catch (e) { return null; }
+}
+"""
 _HASH_JS = ("() => { window.dispatchEvent(new HashChangeEvent('hashchange'));"
             " window.dispatchEvent(new PopStateEvent('popstate')); }")
 
@@ -532,6 +551,10 @@ class Engine:
                 self._rcache.attach(self.ctx)
             except Exception:
                 pass
+        try:
+            self.ctx.route(domtaint.ATTACKER_JS_RE, self._attacker_route)
+        except Exception:
+            pass
         self.ctx.set_default_navigation_timeout(int(self.timeout * 1000))
         self.ctx.set_default_timeout(int(self.timeout * 1000))
         if self.auth_headers:
@@ -541,6 +564,20 @@ class Engine:
                 pass
         self.ctx.add_init_script(_INIT_SCRIPT)
         return self
+
+    def _attacker_route(self, route):
+        try:
+            got = domtaint.attacker_js(route.request.url, route.request.resource_type)
+            if got:
+                route.fulfill(status=200, content_type=got[0], body=got[1],
+                              headers={"Access-Control-Allow-Origin": "*"})
+                return
+        except Exception:
+            pass
+        try:
+            route.abort()
+        except Exception:
+            pass
 
     def _media_route(self, route):
         try:
@@ -683,12 +720,24 @@ class Engine:
 
         page.on("response", _on_resp)
         seen_idx = {}
+        pops = []
+        page.on("popup", lambda pp: pops.append(pp) if len(pops) < 4 else None)
+        ctx_dialog = _mk_handler(msgs)
+        try:
+            self.ctx.on("dialog", ctx_dialog)
+        except Exception:
+            ctx_dialog = None
 
         def _drain():
             try:
                 frames = list(page.frames)
             except Exception:
                 frames = [page.main_frame]
+            for pp in pops:
+                try:
+                    frames.extend(pp.frames)
+                except Exception:
+                    pass
             for fr in frames:
                 try:
                     prog = fr.evaluate("window.__xd || []")
@@ -739,6 +788,16 @@ class Engine:
         except Exception:
             pass
         finally:
+            if ctx_dialog is not None:
+                try:
+                    self.ctx.remove_listener("dialog", ctx_dialog)
+                except Exception:
+                    pass
+            for pp in pops:
+                try:
+                    pp.close()
+                except Exception:
+                    pass
             try:
                 page.close()
             except Exception:
@@ -1248,7 +1307,7 @@ class Engine:
     def _exploit_nav(self, url, source, payload):
         kind, name = source
         w = self.dom_wait
-        if kind in ("q", "f", "h", "k", "p"):
+        if kind in ("q", "f", "h", "k", "p", "s"):
             target = domtaint.inject_url(url, source, payload)
             return self._run(lambda p: p.goto(target, wait_until="domcontentloaded"),
                              hashnav=(kind in ("h", "k")), wait=w)
@@ -1332,6 +1391,8 @@ class Engine:
             esc = self._escape_probe(page_url, names, common, hints)
 
         def rank(h):
+            if h.get("whole"):
+                return -1
             cls = domtaint.sink_class(h["sink"])
             st = esc.get((h["sink"], h["source"]))
             if cls == "html":
@@ -1393,7 +1454,7 @@ class Engine:
                     lead["confirm_marker"] = m
                     lead["trigger"] = phase
                     lead["poc"] = (domtaint.inject_url(page_url, src, payload)
-                                   if src[0] in ("q", "f", "h", "k", "p") else page_url)
+                                   if src[0] in ("q", "f", "h", "k", "p", "s") else page_url)
                     notes = []
                     if phase != "auto":
                         notes.append("kullanici etkilesimi gerekir (sayfadaki gorunur "
@@ -1428,23 +1489,25 @@ class Engine:
                 out.append(c)
         return out
 
-    def csti_page(self, page_url, names=None):
+    def _csti_probe(self, page_url, names, wrap):
         plan = domtaint.Plan(page_url, names)
         values = {}
 
         def vf(kind, name):
             c = plan.canary(kind, name)
             values[c] = (kind, name)
-            return c + "{{7*191}}"
+            return ("'%s'+7*191" % c) if wrap is None else (c + wrap[0] + "7*191" + wrap[1])
 
         target = plan.build(vf)
         page = self._new_page()
         text = ""
+        syms = None
         try:
             page.on("dialog", lambda d: _safe_dismiss(d))
             page.goto(target, wait_until="domcontentloaded")
             self._settle(page, self.dom_wait)
             text = page.evaluate("document.body ? document.body.innerText : ''") or ""
+            syms = page.evaluate(_NG_SYMBOLS_JS)
         except Exception:
             pass
         finally:
@@ -1452,19 +1515,30 @@ class Engine:
                 page.close()
             except Exception:
                 pass
-        src = None
+        if not (isinstance(syms, list) and len(syms) == 2 and all(
+                isinstance(x, str) and 0 < len(x) <= 6 for x in syms)):
+            syms = None
         for c, s in values.items():
             if c + "1337" in text:
-                src = s
-                break
+                return s, syms
+        return None, syms
+
+    def csti_page(self, page_url, names=None):
+        wrap = ("{{", "}}")
+        src, syms = self._csti_probe(page_url, names, wrap)
+        if src is None and syms and tuple(syms) != wrap:
+            wrap = tuple(syms)
+            src, _ = self._csti_probe(page_url, names, wrap)
+        if src is None:
+            wrap = None
+            src, _ = self._csti_probe(page_url, names, None)
         if src is None:
             return None
         m = new_marker()
         lead = {"url": page_url, "how": "csti-client", "sources": [_src_label(src)],
                 "sinks": ["template-expression"], "verified": False, "severity": "medium",
                 "evaluated": True}
-        for tpl in domtaint.CSTI_PAYLOADS:
-            payload = tpl % m
+        for payload in domtaint.csti_payloads(m, wrap is None, wrap or ("{{", "}}")):
             if self._fired(self._exploit_nav(page_url, src, payload), m):
                 lead.update({"verified": True, "how": "dom-execution", "severity": "high",
                              "verified_payload": payload, "payload": payload,
@@ -1552,6 +1626,7 @@ def _src_label(src):
     kind, name = src
     return {"q": "query:" + str(name), "f": "fragment-route:" + str(name),
             "h": "location.hash", "k": "location.hash:" + str(name),
+            "s": "location.search",
             "w": "window.name", "p": "location.pathname", "r": "document.referrer",
             "m": "postMessage:" + str(name).split("|")[0]}.get(kind, str(src))
 
