@@ -50,13 +50,18 @@ class _Parser(HTMLParser):
         if tag == "form":
             self._form = {"action": htmllib.unescape(d.get("action", "")),
                           "method": (d.get("method") or "get").lower(),
-                          "fields": [], "values": {}}
+                          "fields": [], "values": {}, "files": [],
+                          "multipart": "multipart" in (d.get("enctype") or "").lower()}
         if tag in ("input", "textarea", "select", "button") and self._form is not None \
                 and d.get("name"):
             itype = (d.get("type") or "").lower()
             if tag == "button" and itype not in ("", "submit"):
                 return
             if itype in ("checkbox", "radio") and d.get("name") in self._form["values"]:
+                return
+            if itype == "file":
+                if d["name"] not in self._form["files"]:
+                    self._form["files"].append(d["name"])
                 return
             if d["name"] not in self._form["fields"]:
                 self._form["fields"].append(d["name"])
@@ -187,7 +192,7 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
             except Exception:
                 pass
             for form in parser.forms:
-                if not form["fields"]:
+                if not form["fields"] and not form.get("files"):
                     continue
                 if form["method"] == "get":
                     turl = _form_url(url, form)
@@ -198,7 +203,9 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
                     action = action.split("#")[0] if action else None
                     if action and _in_scope(action, seed_hosts, seed_rdns, mode, scope):
                         forms_out.append({"action": action, "fields": form["fields"],
-                                          "values": form.get("values", {})})
+                                          "values": form.get("values", {}),
+                                          "files": form.get("files") or [],
+                                          "multipart": bool(form.get("multipart"))})
             for frag in parser.inline:
                 for e in _js_endpoints(url, frag):
                     if _in_scope(e, seed_hosts, seed_rdns, mode, scope):

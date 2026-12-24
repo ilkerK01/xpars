@@ -67,8 +67,8 @@ python -m xpars -u example.com --crawl --thorough --html report.html
 
 There are two input styles:
 
-1. **Direct** — a URL (or a `--urls` list) with parameters is tested as given.
-2. **Discovery** — give a domain and `--auto`/`--crawl`; xpars crawls links, GET/POST
+1. **Direct**: a URL (or a `--urls` list) with parameters is tested as given.
+2. **Discovery**: give a domain and `--auto`/`--crawl`; xpars crawls links, GET/POST
    forms, inline JS, external `.js`, `robots.txt` and the sitemap, cleans the surface,
    then scans. Add `--passive` for Wayback/urlscan/OTX URL harvesting.
 
@@ -98,7 +98,7 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
    The reflected slice is aligned so each character is judged independently: raw,
    HTML-entity-encoded, or JS-escaped. The application's own `">` characters cannot be
    mistaken for the probe's.
-3. **Context classification.** Every reflection is placed in a context — `html`,
+3. **Context classification.** Every reflection is placed in a context: `html`,
    `attribute` (quoted/unquoted), `event_handler`, `script`, `rcdata`, `style`,
    `comment`, `uri` (href/src, `javascript:`), `json`, `encoded`. A parameter can reflect
    in several places at once; xpars collects them all and selects the most exploitable
@@ -153,6 +153,36 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
   Payloads are then rebuilt with each deleted token nested in itself or in another
   deleted token (`<scr<scriptipt>`), or in mixed case, at most 14 requests. A filter
   that loops until nothing is left is not reported.
+- **Filters that edit the payload.** When a payload comes back changed, the difference
+  shows what the filter removed. Variants are rebuilt around it: the removed piece nested
+  in itself, mixed case, other whitespace between tag and handler, an unclosed tag, and
+  other spellings of a closing tag (`</textarea >`, `</TEXTAREA>`). At most 40 requests.
+  When nothing changed visibly but no payload landed, a second round with transformed
+  payloads (160 requests at most) runs before the parameter is given up.
+- **Values the server decodes.** A parameter whose own value is base64 or JSON is sent
+  the payload in that form, field by field. If `<`, `"` or `'` do not come back raw the
+  payload is also tried percent-encoded one and two more times, in full-width Unicode
+  (for servers that normalise after filtering), and on GBK/Big5/Shift_JIS pages with a
+  lead byte in front of the quote. A value that must keep its original content (a URL
+  the server validates) gets the payload appended or prepended. A filter that reads only
+  the start of the value is tried with 700 characters of padding. Eight extra probes per
+  parameter at most; the finding says which form worked. POST form fields get the same
+  pass (base64, JSON field, extra encoding, full-width, padding, kept value); the
+  reproduction line and the browser confirmation send the field in that form.
+- **Matrix parameters.** `;name=value` pairs in a path segment are injection points.
+- **Regular-expression literals.** A reflection inside `/.../` in a script is its own
+  context; a payload that closes the literal with `/` is tried, and an endpoint that
+  escapes `/` is not reported.
+- **Two parameters together.** When two values land in the same script, quotes are
+  removed or escaped and the backslash is not, the first parameter is sent a single
+  backslash and the second the code. The finding URL carries the companion value.
+- **Value that lands in the policy header.** If another parameter of the same URL is
+  written into `Content-Security-Policy`, a copy of each finding is made with
+  `;script-src-elem 'unsafe-inline' ...` appended to that parameter. An endpoint that
+  strips `;` gets no copy.
+- **Markup that survives a sanitizer with `id` and `name`.** One probe checks whether a
+  harmless tag keeps those attributes. If so a low-severity lead is created and the
+  browser tries DOM clobbering against the globals the page's scripts read (see below).
 - **JSON awareness.** Reflections in a `application/json` body are marked `medium` (a pure
   JSON API is usually not executable); `<script type="application/json">` data blocks are
   not mistaken for executable script unless a real `</script>` breakout exists.
@@ -163,10 +193,10 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
 
 | Surface | Flag | Default |
 |---|---|---|
-| URL query parameters | — | on |
+| URL query parameters | none | on |
 | Parameter **names** (a name echoed unescaped) | none | on, one extra request per URL |
 | Tag-shaped input on values that do not echo plain text | none | on, one extra request per dead parameter |
-| GET/POST form fields | — | on (POST off with `--no-post`) |
+| GET/POST form fields | none | on (POST off with `--no-post`) |
 | Flat & nested JSON body | `--data` / `--json` / `--json-data` | with data |
 | Multipart form fields | `--multipart` | off |
 | GraphQL `variables`/`query` | `--graphql-query` | off |
@@ -210,9 +240,9 @@ page shows a literal value next to a name (`{debug: '1', id: n}` or `?debug=1&id
 other names are tested again with that value fixed, which finds parameters that only
 reflect while a sibling parameter is set.
 
-- `--discover-full` — larger embedded wordlist (`xpars/data/params.txt`).
-- `--param-wordlist file.txt` — your own list (e.g. SecLists).
-- `--discover-endpoints N` — how many distinct endpoints per host to mine.
+- `--discover-full`: larger embedded wordlist (`xpars/data/params.txt`).
+- `--param-wordlist file.txt`: your own list (e.g. SecLists).
+- `--discover-endpoints N`: how many distinct endpoints per host to mine.
 
 ---
 
@@ -303,19 +333,51 @@ these with a tick and moves them to the `-confirmed` detect file.
   `precondition: stored-source` and `medium` severity: the attacker has to be able to
   write that value first. Pages of one host with the same keys and the same scripts get
   this extra load at most three times.
+- **Stored source chains.** While pages are observed, every write to `localStorage`,
+  `sessionStorage` and `document.cookie` that carries the canary from the address is
+  recorded with the page and the parameter that wrote it. Property-style writes
+  (`localStorage.key = value`) are caught by reading the storage once the page has
+  settled. When one page writes a key from
+  its address and another page sends that key into a sink, the two are confirmed
+  together: the writer is opened with the payload, then the reader, and the dialog has to
+  open. Such a finding is reported as `dom-execution-chain` with both addresses, loses
+  the precondition and counts as verified. A stored source without a writer stays
+  conditional: the reports list it in a separate `DOM KOSULLU` section and the summary
+  counts it apart from the verified findings. Writer pages skipped by `--resume` are not
+  known to the run, so a chain across a resumed run can stay conditional.
 - **AngularJS.** Besides the generic constructor payloads, the confirmation tries sandbox
   escapes for the 1.x line and follows custom interpolation symbols
   (`$interpolateProvider.startSymbol('[[')`). Input that already lands inside an
   expression is tested as a bare expression.
   The expression probe also runs on pages without a known framework when the document
   contains `{{`, which covers hand-written template code.
+  Array messages (`data[0] === 'ready'`), nested fields (`data.job.code`) and numeric or
+  boolean comparisons are part of the shape. A literal that ends in a completion word
+  (`...:done`, `...:ready`) is a notice, not an action, and is sent.
+- **`window.name` as JSON.** When the page runs `JSON.parse(window.name)`, the fields it
+  reads and the values it compares them with are used to build the name.
+- **Value that must contain the page's host.** If the scripts look for
+  `location.host` inside a value before using it, the canaries are sent with
+  `//<host>` appended and the payload keeps that tail
+  (`javascript:alert(1)//<host>`).
+- **Attribute gadgets.** When injected markup does not run, the `data-*` attributes the
+  page's own scripts read (`[data-x]`, `dataset.x`, `getAttribute('data-x')`) are
+  collected from the page and its same-origin scripts. A plain element carrying those
+  attributes with a script address, code or markup as value is tried; under
+  `'strict-dynamic'` the trusted script loads it. Ten page loads at most.
+- **DOM clobbering.** Globals the scripts read with a fallback (`window.cfg || {...}`,
+  `typeof cfg`) and the properties taken from them are collected. Anchors with that `id`
+  and `name` whose `href` is an attacker script address are injected, together with
+  `<img name=currentScript src=...>` for bundlers that derive their public path from
+  `document.currentScript`. Four page loads at most.
 - **Structured parameters.** A query value that is JSON, or base64 of JSON, is decoded;
   each string field gets its own canary and the value is re-encoded, first all fields at
   once and then one field at a time so that fields the page validates keep their
   original value. The finding names the field (`query:state.user.name`).
 - **Prototype pollution.** Property names read by the page's scripts are sent as
-  `__proto__[name]`, `__proto__.name` and `constructor[prototype][name]` in the query and
-  the fragment; a canary that reaches a sink is confirmed with a payload. One extra page
+  `__proto__[name]`, `__proto__.name`, `constructor[prototype][name]` and
+  `constructor.prototype.name` in the query and the fragment (appended to a fragment
+  that already holds `key=value` pairs); a canary that reaches a sink is confirmed with a payload. One extra page
   load, only on pages whose scripts parse the address, at most three pages per script
   shape and host.
 - **Weak origin checks.** A partial string or regular expression compared against
@@ -358,10 +420,10 @@ these with a tick and moves them to the `-confirmed` detect file.
 
 **Payloads**
 
-- `--payloads FILE` — your own list.
-- `--full-payloads` — expanded pool (`xpars/data/payloads_full.txt`, ~4500 vectors, brand
+- `--payloads FILE`: your own list.
+- `--full-payloads`: expanded pool (`xpars/data/payloads_full.txt`, ~4500 vectors, brand
   traces stripped); thorough but slow.
-- `--evade` — multiply payloads with encoding variants when a WAF/filter is present.
+- `--evade`: multiply payloads with encoding variants when a WAF/filter is present.
 - WAF-adaptive scouting (on by default, GET parameters only): the fixed payload order is
   sent as before, with its own list and its own 20-consecutive-block cut-off; what the
   scout finds is added after it and never takes a place in that list. From the first
@@ -431,20 +493,38 @@ with `--run-dir` or `XPARS_RUNS`; `--no-runlog` disables it). The last run's pat
 `~/.xpars/runs/SON.txt`. Files are written line by line, so a killed process still leaves a
 record.
 
-- `ozet.md` — command, commit, duration, request/status counts, the distribution of
+- `ozet.md`: command, commit, duration, request/status counts, the distribution of
   per-parameter decisions, and **near misses**: parameters that reflected and carried a raw
   `<`/quote yet produced no finding, budget-exhausted parameters, WAF blocks, findings
   detected but not browser-verified, DOM flows seen but not confirmed.
-- `olaylar.jsonl` — per-parameter decision and reason (`bulgu`, `yansima-yok`,
+- `olaylar.jsonl`: per-parameter decision and reason (`bulgu`, `yansima-yok`,
   `yansidi-kirilma-yok`, `waf-taban-engeli`, `kapali-sayfa`, …), context, surviving
   characters, payloads sent, response excerpt; every browser confirmation; every DOM page's
   source/sink/escape/result trace; errors.
-- `istekler.jsonl` — every HTTP request (method, URL, status, time, bytes); `B-` lines are
+- `istekler.jsonl`: every HTTP request (method, URL, status, time, bytes); `B-` lines are
   responses the browser received.
 - `konsol.txt`, `sonuc.json`, `hatalar.log`, `calisma.json` (version, pid, state).
 - Cookie, `Authorization` and token/password-named parameter values are masked with `***`.
 
 ---
+
+## Header and upload entry points
+
+- **Referer query.** Besides the plain `Referer` value, one probe sends a referrer whose
+  query carries the payload in the usual search parameter names (`q`, `s`, `search`,
+  `utm_*`, ...). A page that prints the search term its visitor came with is reachable
+  from an attacker page with `referrer` policy `unsafe-url`, so the finding is `high`.
+- **Stored header values.** If a header payload does not run in the response that
+  carried it, the page is loaded once more without the header. Execution there means
+  the value was stored and is shown to other visitors (`stored-header-execution`).
+- **Header split to body.** When `--crlf` finds that a parameter can end a response
+  header line, a second finding is made whose payload ends the headers, sets
+  `Content-Type: text/html` and writes markup into the body; the browser confirms it.
+- **File names.** `<input type=file>` fields of POST forms are scanned by sending a small
+  text file whose name is the payload. The browser repeats the upload with an in-memory
+  file of that name.
+- **Hints in HTML comments.** `name=value` pairs found in comments (`<!-- debug=1 -->`)
+  are added to the page's URL during `--discover` and the result is scanned again.
 
 ## Safety
 

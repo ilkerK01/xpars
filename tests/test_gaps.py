@@ -180,7 +180,7 @@ def test_param_budget_caps_requests(gsrv):
         scanner.scan(_client(), [gsrv + "/many?q=1"], threads=1,
                      payloads_list=payloads.load_full())
         assert COUNTS.get("/many", 0) <= 40 + len(scanner.SPLIT_GROUPS) + 6 + scanner.STRIP_MAX + 1 \
-            + scanner.REPAIR_MAX + scanner.TRANSPORT_MAX * 3
+            + scanner.REPAIR_MAX + scanner.TRANSPORT_MAX * 3 + len(scanner.SANITIZER_SET) + 2
     finally:
         scanner.PARAM_BUDGET = old
 

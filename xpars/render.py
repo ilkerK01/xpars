@@ -20,7 +20,9 @@ _KEEP_TYPES = {"xhr", "fetch", "document", "script"}
 _FORMS_JS = """() => Array.from(document.forms).map(f => ({
     action: f.action || location.href,
     method: (f.method || 'get').toLowerCase(),
-    fields: Array.from(f.elements).filter(e => e.name).map(e => e.name)
+    fields: Array.from(f.elements).filter(e => e.name && e.type !== 'file').map(e => e.name),
+    files: Array.from(f.elements).filter(e => e.name && e.type === 'file').map(e => e.name),
+    multipart: (f.enctype || '').toLowerCase().indexOf('multipart') >= 0
 }))"""
 
 
@@ -327,10 +329,16 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             for form in forms:
                 action = (form.get("action") or url).split("#")[0]
                 fields = form.get("fields") or []
-                if not fields or not _in_scope(action, seed_hosts, seed_rdns, mode, scope):
+                files = form.get("files") or []
+                if not (fields or files) \
+                        or not _in_scope(action, seed_hosts, seed_rdns, mode, scope):
                     continue
                 if form.get("method") == "post":
-                    page_posts.append({"action": action, "fields": fields, "values": {}})
+                    page_posts.append({"action": action, "fields": fields, "values": {},
+                                       "files": files,
+                                       "multipart": bool(form.get("multipart"))})
+                elif not fields:
+                    continue
                 else:
                     q = urlencode([(f, "1") for f in fields])
                     page_eps.add(action + ("&" if "?" in action else "?") + q)

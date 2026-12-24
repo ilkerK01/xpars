@@ -10,6 +10,10 @@ import requests
 
 from . import runlog, waf
 
+LOCAL_ERRORS = (requests.exceptions.InvalidHeader, requests.exceptions.InvalidURL,
+                requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema,
+                requests.exceptions.URLRequired, UnicodeError, ValueError, TypeError)
+
 MAX_BYTES = 8_000_000
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -327,6 +331,9 @@ class Client:
                                             cookies=cookies,
                                             timeout=self.timeout,
                                             allow_redirects=True, stream=True)
+            except LOCAL_ERRORS as exc:
+                self._log(method, url, "yerel: " + type(exc).__name__, t0)
+                raise exc
             except Exception as exc:
                 last = exc
                 self._log(method, url, "err: " + type(exc).__name__, t0)
@@ -378,6 +385,11 @@ class Client:
             files = {k: (None, "" if v is None else str(v)) for k, v in data.items()}
             return self.request("POST", url, files=files)
         return self.request("POST", url, data=data)
+
+    def post_file(self, url, data, field, filename, content=b"xpars", ctype="text/plain"):
+        files = {k: (None, "" if v is None else str(v)) for k, v in (data or {}).items()}
+        files[field] = (filename, content, ctype)
+        return self.request("POST", url, files=files)
 
     def post_json(self, url, obj):
         return self.request("POST", url, json=obj)

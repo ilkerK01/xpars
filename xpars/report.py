@@ -54,11 +54,15 @@ def poc(f):
         vals = f.get("form_values") or {}
         flag = " -F " if f.get("multipart") else " --data-urlencode "
         parts = []
+        try:
+            sent = transport.field(f.get("transport"), payload)
+        except Exception:
+            sent = payload
         for fld in fields:
-            v = payload if fld == name else str(vals.get(fld, "1"))
+            v = sent if fld == name else str(vals.get(fld, "1"))
             parts.append(flag.strip() + " " + _q(fld + "=" + v))
         if name not in fields:
-            parts.append(flag.strip() + " " + _q(name + "=" + payload))
+            parts.append(flag.strip() + " " + _q(name + "=" + sent))
         return "curl -sk -X POST " + _q(url) + " " + " ".join(parts)
     if method == "POST-JSON":
         tpl = f.get("json_template")
@@ -221,12 +225,17 @@ def render(result):
     disc = result.get("discovered") or []
     disc_params = sum(len(d.get("params", [])) for d in disc)
     nconf = len([f for f in result.get("findings", []) if f.get("verified")])
-    ndconf = len([d for d in result.get("dom", []) if d.get("verified")])
+    ndconf = len([d for d in result.get("dom", []) if d.get("verified")
+                  and not d.get("precondition")])
+    ndcond = len([d for d in result.get("dom", []) if d.get("verified")
+                  and d.get("precondition")])
     summary = "bulgu: %d  dom: %d  blind: %d  kesif: %d" % (
         len(result["findings"]), len(result["dom"]),
         len(result["blind_sent"]), disc_params)
     if c is not None:
         summary += "  | DOGRULANDI -> bulgu: %d  dom: %d" % (nconf, ndconf)
+        if ndcond:
+            summary += "  kosullu dom: %d" % ndcond
     lines.append(summary)
     for d in disc:
         lines.append("")
@@ -279,8 +288,22 @@ def render(result):
             emit_finding(item)
 
     dom = result.get("dom", [])
-    dom_conf = [d for d in dom if d.get("verified")]
+    dom_conf = [d for d in dom if d.get("verified") and not d.get("precondition")]
+    dom_cond = [d for d in dom if d.get("verified") and d.get("precondition")]
     dom_lead = [d for d in dom if not d.get("verified")]
+    if dom_cond:
+        lines.append("")
+        lines.append("== DOM KOSULLU: %d (tarayicida yurutuldu, tek basina somurulemez) =="
+                     % len(dom_cond))
+        for d in dom_cond:
+            lines.append("")
+            lines.append("[DOM-KOSULLU] %s" % d["url"])
+            lines.append("  kaynak  : %s" % ", ".join(d.get("sources", [])))
+            lines.append("  sink    : %s" % ", ".join(d.get("sinks", [])))
+            if d.get("payload"):
+                lines.append("  payload : %s" % d["payload"])
+            if d.get("note"):
+                lines.append("  kosul   : %s" % d["note"])
     if dom_conf:
         lines.append("")
         lines.append("== DOM DOGRULANDI: %d (tarayicida yurutuldu) ==" % len(dom_conf))
@@ -440,7 +463,9 @@ def to_html(result, target="scan"):
     doms = sorted(result.get("dom", []), key=lambda d: (not d.get("verified"),
                                                         d.get("url") or ""))
     for d in doms:
-        dver = ('<span class="ver">&#10003;</span>' if d.get("verified")
+        dver = ('<span class="muted">kosullu</span>' if d.get("verified")
+                and d.get("precondition")
+                else '<span class="ver">&#10003;</span>' if d.get("verified")
                 else '<span class="muted">hayir</span>')
         dom_rows.append("<tr><td>%s</td><td><code>%s</code></td><td>%s</td><td>%s</td>"
                         "<td><code>%s</code></td><td><code>%s</code></td><td>%s</td></tr>" % (
@@ -448,7 +473,10 @@ def to_html(result, target="scan"):
                             _esc(", ".join(d.get("sinks", []))), _esc(d.get("payload")),
                             _esc(d.get("poc") if d.get("verified") else ""),
                             _esc(d.get("note") or "")))
-    dom_ver = [d for d in result.get("dom", []) if d.get("verified")]
+    dom_ver = [d for d in result.get("dom", []) if d.get("verified")
+               and not d.get("precondition")]
+    dom_cond = [d for d in result.get("dom", []) if d.get("verified")
+                and d.get("precondition")]
     disc_rows = []
     for d in result.get("discovered", []):
         disc_rows.append("<tr><td><code>%s</code></td><td>%s</td><td>%s</td></tr>" % (
@@ -470,6 +498,9 @@ def to_html(result, target="scan"):
                  % len(findings))
     parts.append("<div class='card'><b>%d</b><span>dogrulanmis DOM XSS</span></div>"
                  % len(dom_ver))
+    if dom_cond:
+        parts.append("<div class='card'><b>%d</b><span>kosullu DOM (on kosul gerekir)</span>"
+                     "</div>" % len(dom_cond))
     if skipped:
         parts.append("<div class='card' style='border-color:#c0392b'>"
                      "<b style='color:#c0392b'>%d</b><span>TARANAMAYAN</span></div>"

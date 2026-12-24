@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from urllib.parse import parse_qsl, urlsplit
+
 from . import params, payloads
 
 SEVERITY = {
@@ -96,6 +98,8 @@ def scan_crlf(client, url):
     for name in params.injectable(url):
         mk = payloads.marker()
         seen = set()
+        body_sep = None
+        orig = _orig(url, name)
         for context, value, hdr_name, cookie_name in vectors(mk):
             if context in seen:
                 continue
@@ -111,6 +115,8 @@ def scan_crlf(client, url):
             if not ev:
                 continue
             seen.add(context)
+            if context == "crlf-header":
+                body_sep = "%0d%0a"
             if context in MANUAL:
                 ev = ev + " (verify manually)"
             out.append({
@@ -141,6 +147,8 @@ def scan_crlf(client, url):
             if not ev:
                 continue
             seen.add(context)
+            if body_sep is None:
+                body_sep = raw[:raw.find("Set-Cookie:")]
             out.append({
                 "url": url,
                 "param": name,
@@ -154,4 +162,31 @@ def scan_crlf(client, url):
                 "how": HOW.get(context, "crlf-injection"),
                 "verified": False,
             })
+        if body_sep:
+            out.append({
+                "url": url,
+                "param": name,
+                "method": "GET",
+                "context": "html",
+                "contexts": ["html"],
+                "char_map": "",
+                "status": 200,
+                "payload": "<svg onload=alert(1)>",
+                "working_payloads": [],
+                "transport": {"k": "crlf", "sep": body_sep, "pre": orig},
+                "evidence": "yanit basligina satir sonu yazilabiliyor",
+                "severity": "high",
+                "how": "crlf-body",
+                "verified": False,
+            })
     return out
+
+
+def _orig(url, name):
+    try:
+        for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+            if k == name:
+                return v
+    except Exception:
+        pass
+    return ""

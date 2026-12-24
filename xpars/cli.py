@@ -129,7 +129,7 @@ def _dedup_forms(forms):
     out = []
     seen = set()
     for f in forms:
-        key = (f["action"], tuple(sorted(f["fields"])))
+        key = (f["action"], tuple(sorted(f["fields"])), tuple(sorted(f.get("files") or ())))
         if key not in seen:
             seen.add(key)
             out.append(f)
@@ -1244,6 +1244,13 @@ def _main(argv=None):
                   % (csum["confirmed"], csum["candidates"],
                      csum["dom_confirmed"], csum["dom_candidates"],
                      csum.get("taint_pages", 0)))
+            ncond = len([d for d in result.get("dom") or [] if d.get("verified")
+                         and d.get("precondition")])
+            if ncond:
+                csum["dom_conditional"] = ncond
+                print("[dogrulama] DOM dogrulamalarinin %d tanesi KOSULLU: deger tarayici "
+                      "deposundan geliyor ve onu adresten yazan sayfa bulunamadi (tek "
+                      "basina somurulemez)" % ncond)
             if csum.get("taint_pages_skipped"):
                 print("[dogrulama] UYARI: %d sayfa --taint-pages siniri yuzunden "
                       "izlenmedi (0 = sinirsiz)" % csum["taint_pages_skipped"])

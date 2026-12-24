@@ -317,8 +317,11 @@ def model(host):
     for u in sorted(cands, key=len):
         if not any(k <= u for k in minimal):
             minimal.append(u)
+    single = {next(iter(u)) for u in minimal if len(u) == 1}
     susp = {}
     for ts in raw:
+        if ts & single:
+            continue
         for t in ts - clean:
             susp[t] = susp.get(t, 0.0) + 1.0
     top = max(susp.values()) if susp else 1.0

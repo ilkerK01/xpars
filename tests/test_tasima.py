@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import base64
+import html as _h
+import json
+import re
+import threading
+import unicodedata
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import pytest
+
+from xpars import confirm, crlf, detect, domtaint, http, params, payloads, scanner, transport
+
+NEEDS_PW = pytest.mark.skipif(not confirm.available(), reason="playwright yok")
+VISITS = []
+SAFE_VISITS = []
+
+
+def _page(body, head=""):
+    return ("<!doctype html><html><head><meta charset=utf-8><title>t</title>%s</head>"
+            "<body>%s</body></html>" % (head, body))
+
+
+def _clean(v, keep):
+    out = []
+    pos = 0
+    for m in re.finditer(r"<(/?)([a-zA-Z]+)((?:\s+[^<>]*)?)>", v):
+        out.append(_h.escape(v[pos:m.start()]))
+        pos = m.end()
+        tag = m.group(2).lower()
+        if tag not in ("a", "img", "b", "i", "p"):
+            continue
+        if m.group(1):
+            out.append("</%s>" % tag)
+            continue
+        attrs = []
+        for a in re.finditer(r"([a-zA-Z\-]+)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s\"'>]+)", m.group(3)):
+            k = a.group(1).lower()
+            val = a.group(2).strip("\"'")
+            if k in keep or (k in ("href", "src") and re.match(r"(?:https?:)?//|/", val)):
+                attrs.append('%s="%s"' % (k, _h.escape(val, True)))
+        out.append("<%s%s>" % (tag, (" " + " ".join(attrs)) if attrs else ""))
+    out.append(_h.escape(v[pos:]))
+    return "".join(out)
+
+
+DOM = {
+    "donus": "<script>var a=new URLSearchParams(location.search).get('git')||'';"
+             "if(a.indexOf(location.host)!==-1)setTimeout(function(){location.assign(a);},300);"
+             "</script>",
+    "donusguvenli": "<script>var a=new URLSearchParams(location.search).get('git')||'';"
+                    "try{var u=new URL(a,location.href);if(u.host===location.host&&"
+                    "/^https?:$/.test(u.protocol))setTimeout(function(){location.assign(u.href);"
+                    "},300);}catch(e){}</script>",
+    "kirli": "<script>function coz(s){var c={};s.split('&').forEach(function(p){if(!p)return;"
+             "var i=p.indexOf('='),y=decodeURIComponent(p.slice(0,i)).split('.'),"
+             "v=decodeURIComponent(p.slice(i+1)),h=c;while(y.length>1){var a=y.shift();"
+             "h=h[a]=h[a]||{};}h[y[0]]=v;});return c;}"
+             "var sec=coz(location.hash.slice(1)),ayar={dil:'tr'};"
+             "if(ayar.ekBetik){var s=document.createElement('script');s.src=ayar.ekBetik;"
+             "document.body.appendChild(s);}</script>",
+    "kirliguvenli": "<script>function coz(s){var c=Object.create(null);s.split('&').forEach("
+                    "function(p){if(!p)return;var i=p.indexOf('=');"
+                    "c[decodeURIComponent(p.slice(0,i))]=decodeURIComponent(p.slice(i+1));});"
+                    "return c;}var sec=coz(location.hash.slice(1)),ayar={dil:'tr'};"
+                    "if(ayar.ekBetik){var s=document.createElement('script');s.src=ayar.ekBetik;"
+                    "document.body.appendChild(s);}</script>",
+    "dizi": "<script>addEventListener('message',function(o){var v=Array.isArray(o.data)?"
+            "o.data:[];if(v[0]==='goruntu:hazir'&&typeof v[1]==='string')location.href=v[1];"
+            "});</script>",
+    "icice": "<script>onmessage=function(o){var h=o.origin==='null'?'':"
+             "new URL(o.origin).hostname;if(!h.endsWith('panel.example.gov'))return;"
+             "if(o.data&&o.data.tur==='islem'&&o.data.yuk&&o.data.yuk.kod)"
+             "setTimeout(o.data.yuk.kod,20);};</script>",
+    "iciceguvenli": "<script>onmessage=function(o){if(o.origin!=='https://panel.example.gov')"
+                    "return;if(o.data&&o.data.tur==='islem'&&o.data.yuk&&o.data.yuk.kod)"
+                    "setTimeout(o.data.yuk.kod,20);};</script>",
+    "pencere": "<div id=g></div><script>try{var n=JSON.parse(window.name);"
+               "if(n.surum===3)document.getElementById('g').innerHTML=n.govde;}catch(e){}"
+               "</script>",
+    "pencereguvenli": "<div id=g></div><script>try{var n=JSON.parse(window.name);"
+                      "if(n.surum===3)document.getElementById('g').textContent=n.govde;}"
+                      "catch(e){}</script>",
+    "kose": "<div id=g></div><script>var t=new URLSearchParams(location.search).get('ad')||'';"
+            "document.getElementById('g').textContent='[[ '+t+' ]]';</script>",
+}
+CHAIN = {
+    "yazar": "<script>var f=new URLSearchParams(location.search).get('font');"
+             "if(f)sessionStorage.setItem('okuma.font',f);</script>",
+    "okur": "<div id=g></div><script>var f=sessionStorage.getItem('okuma.font');"
+            "if(f)document.getElementById('g').innerHTML=f;</script>",
+    "kodlayan": "<script>var f=new URLSearchParams(location.search).get('tema');"
+                "if(f)localStorage.setItem('tema.adi',encodeURIComponent(f));</script>",
+    "temaokur": "<div id=g></div><script>var f=localStorage.getItem('tema.adi');"
+                "if(f)document.getElementById('g').innerHTML=f;</script>",
+    "atayan": "<script>var f=new URLSearchParams(location.search).get('renk');"
+              "if(f){localStorage.vurgu=f;document.cookie='sonrenk='+encodeURIComponent(f)"
+              "+';path=/';}</script>",
+    "vurguokur": "<div id=g></div><script>var f=localStorage.vurgu;"
+                 "if(f)document.getElementById('g').innerHTML=f;</script>",
+    "kendi": "<textarea id=t></textarea><div id=g></div><script>"
+             "var v=localStorage.getItem('taslak.metni');"
+             "if(v)document.getElementById('g').innerHTML=v;"
+             "document.getElementById('t').oninput=function(){"
+             "localStorage.setItem('taslak.metni',this.value);};</script>",
+}
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, body, code=200, headers=None, ctype="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        for hk, hv in (headers or {}).items():
+            self.send_header(hk, hv)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n).decode("utf-8", "replace")
+        path = urlsplit(self.path).path
+        m = re.search(r'name="belge"; filename="([^"\r\n]*)"', raw)
+        name = unquote(m.group(1)) if m else ""
+        form = parse_qs(raw, keep_blank_values=True)
+        if path in ("/formb64", "/formb64guvenli"):
+            v = form.get("veri", [""])[0]
+            try:
+                x = base64.b64decode(v + "=" * (-len(v) % 4)).decode("utf-8", "replace")
+            except Exception:
+                x = ""
+            self._send(_page("<p>%s</p>" % (x if path == "/formb64" else _h.escape(x, True))))
+        elif path in ("/formezme", "/formezmeguvenli"):
+            v = form.get("not", [""])[0]
+            keep = ("id", "name") if path == "/formezme" else ()
+            self._send(_page("<div>%s</div>" % _clean(v, keep)))
+        elif path == "/yukle":
+            self._send(_page("<p>Alindi: %s</p>" % name))
+        elif path == "/yukleguvenli":
+            self._send(_page("<p>Alindi: %s</p>" % _h.escape(name, True)))
+        else:
+            self._send("yok", 404)
+
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        path = parts.path
+        qs = parse_qs(parts.query, keep_blank_values=True)
+        v = qs.get("q", [""])[0]
+        mat = re.match(r"^(/mat(?:guvenli)?);tur=([^/?#]*)$", path)
+        if mat:
+            x = unquote(mat.group(2))
+            self._send(_page("<p>Tur: %s</p>" % (x if mat.group(1) == "/mat"
+                                                 else _h.escape(x, True))))
+        elif path in ("/b64", "/b64guvenli"):
+            try:
+                x = base64.b64decode(v + "=" * (-len(v) % 4)).decode("utf-8", "replace")
+            except Exception:
+                x = ""
+            self._send(_page("<p>%s</p>" % (x if path == "/b64" else _h.escape(x, True))))
+        elif path in ("/ikikat", "/ikikatguvenli"):
+            if "<" in v or '"' in v:
+                self._send(_page("<p>gecersiz</p>"))
+                return
+            x = unquote(v)
+            self._send(_page("<p>%s</p>" % (x if path == "/ikikat" else _h.escape(x, True))))
+        elif path in ("/genis", "/genisguvenli"):
+            if path == "/genis":
+                x = unicodedata.normalize("NFKC", _h.escape(v, True))
+            else:
+                x = _h.escape(unicodedata.normalize("NFKC", v), True)
+            self._send(_page("<p>%s</p>" % x))
+        elif path in ("/dolgu", "/dolguguvenli"):
+            bad = "<" in (v[:500] if path == "/dolgu" else v)
+            self._send(_page("<p>%s</p>" % ("gecersiz" if bad else v)))
+        elif path in ("/kapanis", "/kapanisguvenli"):
+            if path == "/kapanis":
+                x = v.replace("</textarea>", "").replace('"', "&quot;")
+            else:
+                x = _h.escape(v, True)
+            self._send(_page("<textarea>%s</textarea>" % x))
+        elif path in ("/duzenli", "/duzenliguvenli"):
+            x = v.replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+            x = x.replace("<", "\\x3c").replace("\n", "")
+            if path == "/duzenliguvenli":
+                x = x.replace("/", "\\/")
+            self._send(_page("<p id=s></p><script>var r = /^%s/i;"
+                             "document.getElementById('s').textContent = r.source;</script>" % x))
+        elif path in ("/ikili", "/ikiliguvenli"):
+            def esc(t):
+                if path == "/ikiliguvenli":
+                    t = t.replace("\\", "\\\\")
+                return t.replace("'", "").replace("<", "\\x3c").replace("\n", "")
+            ad = esc(qs.get("ad", [""])[0])
+            soyad = esc(qs.get("soyad", [""])[0])
+            self._send(_page("<p id=s></p><script>var ad = '%s', soyad = '%s';"
+                             "document.getElementById('s').textContent = ad;</script>"
+                             % (ad, soyad)))
+        elif path in ("/ilke", "/ilkeguvenli"):
+            iz = qs.get("iz", ["a1"])[0]
+            if path == "/ilkeguvenli":
+                iz = re.sub(r"[^A-Za-z0-9]", "", iz)
+            iz = iz.replace("\r", "").replace("\n", "")
+            self._send(_page("<p>%s</p>" % qs.get("not", [""])[0]), headers={
+                "Content-Security-Policy":
+                    "default-src 'self'; script-src 'self'; report-uri /rapor?iz=%s" % iz})
+        elif path in ("/arac", "/aracguvenli"):
+            nonce = base64.b64encode(threading.current_thread().name.encode()
+                                     + str(len(VISITS) + id(self)).encode()).decode()[:22]
+            attr = "data-ek" if path == "/arac" else "data-sabit"
+            self._send(_page(
+                "<p>%s</p><p id=w %s='/sabit.js'></p><script nonce='%s'>"
+                "document.querySelectorAll('[data-ek]').forEach(function(d){"
+                "var s=document.createElement('script');s.src=d.dataset.ek;"
+                "document.head.appendChild(s);});</script>" % (v, attr, nonce)),
+                headers={"Content-Security-Policy":
+                         "default-src 'self'; script-src 'nonce-%s' 'strict-dynamic'; "
+                         "base-uri 'none'; object-src 'none'" % nonce}
+                if path == "/arac" else {"Content-Security-Policy":
+                                         "default-src 'self'; script-src 'nonce-%s'; "
+                                         "base-uri 'none'; object-src 'none'" % nonce})
+        elif path in ("/ezme", "/ezmeguvenli"):
+            keep = ("id", "name") if path == "/ezme" else ()
+            self._send(_page(
+                "<article>%s</article><script>var ayar = window.siteAyar || "
+                "{betik: '/sabit.js'};var s = document.createElement('script');"
+                "s.src = ayar.betik;document.body.appendChild(s);</script>" % _clean(v, keep)))
+        elif path in ("/paketli", "/paketliguvenli"):
+            keep = ("id", "name") if path == "/paketli" else ()
+            self._send(_page("<article>%s</article><script src='/paket.js'></script>"
+                             % _clean(v, keep)))
+        elif path == "/paket.js":
+            self._send("(function(){var b=document.currentScript,u=b?b.src:'';"
+                       "u=u.replace(/[?#].*$/,'').replace(/\\/[^\\/]+$/,'/');"
+                       "var s=document.createElement('script');s.src=u+'ek.js';"
+                       "document.head.appendChild(s);})();", ctype="application/javascript")
+        elif path in ("/sabit.js", "/ek.js"):
+            self._send("void 0;", ctype="application/javascript")
+        elif path in ("/satir", "/satirguvenli"):
+            dil = qs.get("dil", ["tr"])[0]
+            if path == "/satirguvenli":
+                dil = re.sub(r"[\r\n]", "", dil)
+            data = b"<!doctype html><p>dil</p>"
+            self.wfile.write(("HTTP/1.1 200 OK\r\nX-Dil: %s\r\nContent-Type: text/plain\r\n"
+                              "Content-Length: %d\r\nConnection: close\r\n\r\n"
+                              % (dil, len(data))).encode("latin-1", "replace") + data)
+            self.close_connection = True
+        elif path in ("/gelis", "/gelisguvenli"):
+            ref = self.headers.get("Referer") or ""
+            term = parse_qs(urlsplit(ref).query).get("q", [""])[0]
+            self._send(_page("<p>Aradiginiz: %s</p>"
+                             % (term if path == "/gelis" else _h.escape(term, True))))
+        elif path in ("/ziyaret", "/ziyaretguvenli"):
+            ua = self.headers.get("User-Agent") or ""
+            box = VISITS if path == "/ziyaret" else SAFE_VISITS
+            rows = "".join("<li>%s</li>" % (u if path == "/ziyaret" else _h.escape(u, True))
+                           for u in box[-3:])
+            box.append(ua)
+            self._send(_page("<ul>%s</ul>" % rows))
+        elif path in ("/ipucu", "/ipucuguvenli"):
+            ham = qs.get("ham", [""])[0] == "1" and path == "/ipucu"
+            self._send(_page("<p>%s</p><!-- gelistirici: ham=1 ile kacissiz cikti -->"
+                             % (v if ham else _h.escape(v, True))))
+        elif path.startswith("/dom/"):
+            self._send(_page(DOM.get(path[5:], "yok")))
+        elif path.startswith("/zincir/"):
+            self._send(_page(CHAIN.get(path[8:], "yok")))
+        else:
+            self._send("yok", 404)
+
+
+@pytest.fixture(scope="module")
+def srv():
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % s.server_address[1]
+    s.shutdown()
+
+
+def _client():
+    return http.Client(timeout=5, rps=0)
+
+
+def _scan(url, **kw):
+    return scanner.scan(_client(), [url], threads=2, payloads_list=payloads.DEFAULT, **kw)
+
+
+def _working(url, **kw):
+    return [f for f in _scan(url, **kw)["findings"] if f.get("working_payloads")]
+
+
+def _confirmed(url, **kw):
+    fs = _scan(url, **kw)["findings"]
+    confirm.run(fs, [])
+    return [f for f in fs if f.get("verified")]
+
+
+def test_transport_wrappers_build_what_the_server_decodes():
+    assert base64.b64decode(transport.wrap({"k": "b64"}, "<x>")[0]) == b"<x>"
+    assert transport.wrap({"k": "url", "n": 2}, "<")[0] == "%253C"
+    assert unicodedata.normalize("NFKC", transport.wrap({"k": "wide"}, "<a>\"'")[0]) == "<a>\"'"
+    assert transport.wrap({"k": "pad", "n": 5}, "<x>")[0] == "AAAAA<x>"
+    assert transport.wrap({"k": "keep", "pre": "https://a/"}, "P")[0] == "https://a/P"
+    v, raw = transport.wrap({"k": "mb", "lead": "%bf"}, "a'b")
+    assert raw and v == "a%bf%27b"
+    v, raw = transport.wrap({"k": "crlf", "sep": "%0d%0a", "pre": "tr"}, "<svg>")
+    assert raw and v.startswith("tr%0d%0aContent-Type:%20text/html%0d%0a")
+    assert v.endswith("%0d%0a%0d%0a%3Csvg%3E")
+    assert "q=%3Cb%3E" in transport.header_value("Referer", "<b>", "refq")
+    assert transport.header_value("Referer", "<b>") == transport.REFERER_BASE + "<b>"
+
+
+def test_matrix_parameters_are_injectable_and_rewritten_in_the_path():
+    u = "http://h/koleksiyon;tur=roman;dil=tr/liste?s=1"
+    assert set(params.injectable(u)) >= {";tur", ";dil", "s"}
+    assert params.set_param(u, ";tur", "<x>").startswith("http://h/koleksiyon;tur=%3Cx%3E;dil=tr")
+
+
+@pytest.mark.parametrize("vuln,safe,expect", [
+    ("/b64?q=TWVyaGFiYQ==", "/b64guvenli?q=TWVyaGFiYQ==", "b64"),
+    ("/ikikat?q=2026-7", "/ikikatguvenli?q=2026-7", "url"),
+    ("/genis?q=Norvec", "/genisguvenli?q=Norvec", "wide"),
+    ("/mat;tur=roman", "/matguvenli;tur=roman", None),
+])
+def test_values_decoded_after_the_filter_are_reached(srv, vuln, safe, expect):
+    got = _working(srv + vuln)
+    assert got, vuln
+    if expect:
+        assert got[0]["transport"]["k"] == expect, got[0]
+    assert not _working(srv + safe), safe
+
+
+def test_padding_gets_past_a_filter_that_reads_only_the_start(srv):
+    got = _working(srv + "/dolgu?q=selam")
+    assert got and got[0]["transport"]["k"] == "pad", got
+    assert not _working(srv + "/dolguguvenli?q=selam")
+
+
+def test_closing_tag_removed_once_is_rebuilt_by_nesting(srv):
+    got = _working(srv + "/kapanis?q=not")
+    assert got, got
+    first = got[0]["working_payloads"][0]
+    assert first.lower().startswith("</tex") and not first.startswith("</textarea>"), first
+    assert "siliyor" in got[0]["note"] or got[0].get("probe") == "repair"
+    assert not _working(srv + "/kapanisguvenli?q=not")
+
+
+def test_regex_literal_is_a_script_context_of_its_own(srv):
+    body = "<script>var r = /^zqxmark/i;</script>"
+    refs = detect.reflections(body, "zqxmark")
+    assert refs and refs[0]["context"] == "script"
+    assert detect.payload_lands("<script>var r = /^/;alert(1)///i;</script>",
+                                "/;alert(1)//", "script")
+    assert not detect.payload_lands("<script>var r = /^\\/;alert(1)\\/\\//i;</script>",
+                                    "/;alert(1)//", "script")
+    got = _working(srv + "/duzenli?q=ka")
+    assert got and got[0]["working_payloads"][0].startswith("/"), got
+    assert not _working(srv + "/duzenliguvenli?q=ka")
+
+
+def test_two_parameters_together_break_an_escaped_string(srv):
+    got = _working(srv + "/ikili?ad=Ayse&soyad=Kaya")
+    assert got and got[0]["how"] == "pair-backslash", got
+    assert list(got[0]["companion"].values()) == ["\\"]
+    assert not _working(srv + "/ikiliguvenli?ad=Ayse&soyad=Kaya")
+
+
+def test_comment_hints_name_hidden_switches():
+    got = domtaint.mine_comment_hints(
+        "<p>x</p><!-- gelistirici: ham=1 ile kacissiz --><!-- <div class=a id=b> -->"
+        "<!--[if lt IE 9]><script src=x.js></script><![endif]-->")
+    assert got == {"ham": "1"}
+
+
+def test_a_value_that_lands_in_the_policy_header_loosens_it(srv):
+    fs = _scan(srv + "/ilke?not=evrak&iz=a1")["findings"]
+    pair = [f for f in fs if f.get("companion")]
+    assert pair and "script-src-elem" in pair[0]["companion"]["iz"], fs
+    assert pair[0]["param"] == "not"
+    assert not [f for f in _scan(srv + "/ilkeguvenli?not=evrak&iz=a1")["findings"]
+                if f.get("companion")]
+
+
+def test_sanitizer_that_keeps_id_and_name_becomes_a_clobbering_lead(srv):
+    fs = _scan(srv + "/ezme?q=%3Cb%3EYeni%3C/b%3E")["findings"]
+    assert [f["probe"] for f in fs] == ["clobber"], fs
+    assert fs[0]["clobber"]["name"] and fs[0]["clobber"]["href"]
+    assert not _scan(srv + "/ezmeguvenli?q=%3Cb%3EYeni%3C/b%3E")["findings"]
+
+
+def test_clobber_targets_and_payloads_come_from_the_page_code():
+    t = domtaint.clobber_targets(
+        "var ayar = window.siteAyar || {betik: '/a.js'}; s.src = ayar.betik;"
+        "if (typeof izleyici === 'undefined') { } load(izleyici.adres);"
+        "console.log(window.location.href); var q = document.body.x;")
+    assert ("siteAyar", ["betik"]) in t and ("izleyici", ["adres"]) in t
+    assert not [g for g, _ in t if g in ("location", "document", "console")]
+    p = domtaint.clobber_payloads(t, "xq0123456789qx")
+    assert '<a id="siteAyar" name="betik" href="https://xpars-origin.invalid/' in p[0]
+    assert 'name="currentScript"' in p[0]
+    assert domtaint.attr_gadget_names(
+        "document.querySelectorAll('[data-ek]'); el.dataset.kaynakAdres; "
+        "x.getAttribute('data-yol')") == ["ek", "yol", "kaynak-adres"]
+
+
+def test_header_split_becomes_a_body_candidate(srv):
+    fs = crlf.scan_crlf(_client(), srv + "/satir?dil=tr")
+    body = [f for f in fs if f.get("how") == "crlf-body"]
+    assert body and body[0]["method"] == "GET" and body[0]["transport"]["k"] == "crlf"
+    assert body[0]["transport"]["pre"] == "tr"
+    assert not crlf.scan_crlf(_client(), srv + "/satirguvenli?dil=tr")
+
+
+def test_search_term_read_from_the_referrer_is_found(srv):
+    fs = [f for f in scanner.scan_headers(_client(), srv + "/gelis", payloads.DEFAULT,
+                                          cookie_probe=False) if f.get("working_payloads")]
+    assert fs and fs[0]["param"] == "Referer" and fs[0]["header_wrap"] == "refq", fs
+    assert not [f for f in scanner.scan_headers(_client(), srv + "/gelisguvenli",
+                                                payloads.DEFAULT, cookie_probe=False)
+                if f.get("working_payloads")]
+
+
+def test_uploaded_file_name_is_an_injection_point(srv):
+    c = _client()
+    fs, _ = scanner.scan_form(c, srv + "/yukle", [], payloads.DEFAULT, files=["belge"])
+    assert fs and fs[0]["file_field"] and fs[0]["working_payloads"], fs
+    fs, _ = scanner.scan_form(c, srv + "/yukleguvenli", [], payloads.DEFAULT, files=["belge"])
+    assert not [f for f in fs if f.get("working_payloads")]
+
+
+def test_form_fields_get_the_transport_and_clobber_passes(srv):
+    c = _client()
+    vals = {"veri": "TWVyaGFiYQ==", "not": "selam"}
+    fs, _ = scanner.scan_form(c, srv + "/formb64", ["veri"], payloads.DEFAULT, values=vals)
+    assert fs and fs[0]["working_payloads"] and fs[0]["transport"]["k"] == "b64", fs
+    assert fs[0]["form_fields"] == ["veri"]
+    fs, _ = scanner.scan_form(c, srv + "/formb64guvenli", ["veri"], payloads.DEFAULT,
+                              values=vals)
+    assert not [f for f in fs if f.get("working_payloads")]
+    fs, _ = scanner.scan_form(c, srv + "/formezme", ["not"], payloads.DEFAULT, values=vals)
+    assert fs and fs[0].get("probe") == "clobber" and fs[0]["method"] == "POST", fs
+    fs, _ = scanner.scan_form(c, srv + "/formezmeguvenli", ["not"], payloads.DEFAULT,
+                              values=vals)
+    assert not [f for f in fs if f.get("probe") == "clobber"]
+
+
+@NEEDS_PW
+def test_form_transport_finding_fires_in_the_browser(srv):
+    c = _client()
+    vals = {"veri": "TWVyaGFiYQ=="}
+    fs, _ = scanner.scan_form(c, srv + "/formb64", ["veri"], payloads.DEFAULT, values=vals)
+    confirm.run(fs, [])
+    assert [f for f in fs if f.get("verified")], fs
+    from xpars import report
+    assert "TWVy" not in report.poc(fs[0]) and "veri=" in report.poc(fs[0])
+    assert "<" not in report.poc(fs[0]), report.poc(fs[0])
+    fs, _ = scanner.scan_form(c, srv + "/formb64guvenli", ["veri"], payloads.DEFAULT,
+                              values=vals)
+    confirm.run(fs, [])
+    assert not [f for f in fs if f.get("verified")]
+
+
+def test_message_shapes_cover_arrays_nesting_and_numbers():
+    arr = domtaint.mine_msg_shapes([
+        "function(o){var v=Array.isArray(o.data)?o.data:[];"
+        "if(v[0]==='goruntu:hazir'&&typeof v[1]==='string')location.href=v[1];}"])
+    assert arr[0] == ["goruntu:hazir", domtaint.MSG_SLOT]
+    assert domtaint.fill_shape(arr[0], "P") == ["goruntu:hazir", "P"]
+    nested = domtaint.mine_msg_shapes([
+        "function(o){if(o.data&&o.data.tur==='islem'&&o.data.yuk&&o.data.yuk.kod)"
+        "setTimeout(o.data.yuk.kod,20);}"])
+    assert any(s.get("tur") == "islem" and s.get("yuk") == {"kod": domtaint.MSG_SLOT}
+               for s in nested), nested
+    name = domtaint.name_shapes(
+        "try{var n=JSON.parse(window.name);if(n.surum===3)g.innerHTML=n.govde;}catch(e){}")
+    assert any(s.get("surum") == 3 and s.get("govde") == domtaint.MSG_SLOT for s in name)
+    assert not domtaint.name_shapes("var n = window.name; g.innerHTML = n;")
+    assert not domtaint.mine_msg_shapes([
+        "function(o){var v=o.data;if(Array.isArray(v)&&v[0]==='hesap:sil')x(v[1]);}"]) \
+        or not any(isinstance(s, list) for s in domtaint.mine_msg_shapes([
+            "function(o){var v=o.data;if(Array.isArray(v)&&v[0]==='hesap:sil')x(v[1]);}"]))
+
+
+def test_host_literals_in_a_handler_become_origin_hints():
+    hosts = domtaint.mine_handler_hosts(
+        "function(o){var h=new URL(o.origin).hostname;"
+        "if(!h.endsWith('panel.example.gov'))return;run(o.data);}")
+    assert hosts == ["panel.example.gov"]
+    assert "https://xparspanel.example.gov" in domtaint.msg_origins("http://t/", hosts)
+
+
+def test_pollution_url_tries_every_key_spelling_and_keeps_the_fragment():
+    u = domtaint.pp_url("http://h/a#tema.renk=mavi", {"ek": "V"})
+    q, frag = urlsplit(u).query, urlsplit(u).fragment
+    assert "constructor.prototype.ek=V" in q and "__proto__[ek]=V" in q
+    assert frag.startswith("tema.renk=mavi&") and "__proto__.ek=V" in frag
+    assert "constructor.prototype.ek=V" in frag
+    assert urlsplit(domtaint.pp_url("http://h/a#/rota", {"ek": "V"})).fragment == "/rota"
+
+
+@NEEDS_PW
+def test_transport_findings_fire_in_the_browser(srv):
+    for path, safe in (("/b64?q=TWVyaGFiYQ==", "/b64guvenli?q=TWVyaGFiYQ=="),
+                       ("/genis?q=Norvec", "/genisguvenli?q=Norvec"),
+                       ("/ikili?ad=Ayse&soyad=Kaya", "/ikiliguvenli?ad=Ayse&soyad=Kaya"),
+                       ("/duzenli?q=ka", "/duzenliguvenli?q=ka"),
+                       ("/kapanis?q=not", "/kapanisguvenli?q=not")):
+        assert _confirmed(srv + path), path
+        assert not _confirmed(srv + safe), safe
+
+
+@NEEDS_PW
+def test_policy_header_injection_is_confirmed_with_the_companion(srv):
+    got = _confirmed(srv + "/ilke?not=evrak&iz=a1")
+    assert got and got[0]["companion"] and "Content-Security-Policy" in got[0]["note"], got
+    assert not _confirmed(srv + "/ilkeguvenli?not=evrak&iz=a1")
+
+
+@NEEDS_PW
+def test_trusted_script_reading_a_data_attribute_is_a_gadget(srv):
+    got = _confirmed(srv + "/arac?q=Hosgeldiniz")
+    assert got and "data-ek" in got[0]["verified_payload"], got
+    assert "<script" not in got[0]["verified_payload"]
+    assert not _confirmed(srv + "/aracguvenli?q=Hosgeldiniz")
+
+
+@NEEDS_PW
+def test_dom_clobbering_runs_through_the_sanitizer(srv):
+    for path, safe in (("/ezme?q=%3Cb%3EYeni%3C/b%3E", "/ezmeguvenli?q=%3Cb%3EYeni%3C/b%3E"),
+                       ("/paketli?q=%3Cb%3EYeni%3C/b%3E", "/paketliguvenli?q=%3Cb%3EYeni%3C/b%3E")):
+        got = _confirmed(srv + path)
+        assert got and got[0]["how"] == "dom-clobbering", (path, got)
+        assert "onerror" not in got[0]["verified_payload"]
+        assert not _confirmed(srv + safe), safe
+
+
+@NEEDS_PW
+def test_header_split_writes_a_page_the_browser_runs(srv):
+    fs = crlf.scan_crlf(_client(), srv + "/satir?dil=tr")
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["how"].startswith("browser-execution"), fs
+    assert "%0d%0a" in transport.target(got[0]["url"], got[0]["param"],
+                                        got[0]["verified_payload"], got[0]["transport"])
+
+
+@NEEDS_PW
+def test_header_values_are_confirmed_as_referrer_and_as_stored(srv):
+    c = _client()
+    fs = scanner.scan_headers(c, srv + "/gelis", payloads.DEFAULT, cookie_probe=False)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["severity"] == "high" and "unsafe-url" in got[0]["note"], fs
+    del VISITS[:]
+    fs = scanner.scan_headers(c, srv + "/ziyaret", payloads.DEFAULT, cookie_probe=False)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["how"] == "stored-header-execution", fs
+    assert got[0]["param"] == "User-Agent"
+    fs = scanner.scan_headers(c, srv + "/ziyaretguvenli", payloads.DEFAULT, cookie_probe=False)
+    confirm.run(fs, [])
+    assert not [f for f in fs if f.get("verified")]
+
+
+@NEEDS_PW
+def test_uploaded_file_name_fires_in_the_browser(srv):
+    c = _client()
+    fs, _ = scanner.scan_form(c, srv + "/yukle", [], payloads.DEFAULT, files=["belge"])
+    confirm.run(fs, [])
+    assert [f for f in fs if f.get("verified")], fs
+    fs, _ = scanner.scan_form(c, srv + "/yukleguvenli", [], payloads.DEFAULT, files=["belge"])
+    confirm.run(fs, [])
+    assert not [f for f in fs if f.get("verified")]
+
+
+@NEEDS_PW
+def test_dom_sources_with_a_required_shape_are_followed(srv):
+    urls = {"donus": "?git=/saatler", "donusguvenli": "?git=/saatler",
+            "kirli": "#tema.renk=mavi", "kirliguvenli": "#tema.renk=mavi",
+            "kose": "?ad=Ayse"}
+    got = {}
+    with confirm.Engine(timeout=8.0) as eng:
+        for name in DOM:
+            url = "%s/dom/%s%s" % (srv, name, urls.get(name, ""))
+            eng.begin(url)
+            got[name] = [o for o in eng.taint_page(url) if o.get("verified")]
+            eng.end()
+    for name in DOM:
+        if name.endswith("guvenli") or name == "kose":
+            assert not got[name], (name, got[name])
+        else:
+            assert got[name], name
+    assert got["donus"][0]["verified_payload"].startswith("javascript:")
+    assert "konak adini" in got["donus"][0]["note"]
+    assert got["kirli"][0]["sources"] == ["prototip:__proto__[ekBetik]"]
+    assert json.loads(got["dizi"][0]["note"].split("mesaj bicimi: ")[1].split(";")[0]) \
+        == ["goruntu:hazir", "PAYLOAD"]
+    assert "panel.example.gov" in got["icice"][0]["note"]
+    assert '"kod": "PAYLOAD"' in got["icice"][0]["note"]
+    assert "window.name JSON" in got["pencere"][0]["note"]
+
+
+@NEEDS_PW
+def test_hidden_switch_named_in_a_comment_is_tried(srv):
+    hints = domtaint.mine_comment_hints(_client().get(srv + "/ipucu?q=x").text)
+    assert hints == {"ham": "1"}
+    assert _confirmed(params.add_param(srv + "/ipucu?q=x", "ham", "1"))
+    assert not _confirmed(srv + "/ipucuguvenli?q=x&ham=1")
+
+
+@NEEDS_PW
+def test_stored_source_is_unconditional_only_when_a_page_writes_it_from_the_address(srv):
+    pages = [{"url": srv + "/zincir/yazar?font=Georgia", "params": ["font"]},
+             {"url": srv + "/zincir/okur", "params": []},
+             {"url": srv + "/zincir/kodlayan?tema=acik", "params": ["tema"]},
+             {"url": srv + "/zincir/temaokur", "params": []},
+             {"url": srv + "/zincir/atayan?renk=mavi", "params": ["renk"]},
+             {"url": srv + "/zincir/vurguokur", "params": []},
+             {"url": srv + "/zincir/kendi", "params": []}]
+    dom = []
+    confirm.run([], dom, pages=pages)
+    by = {urlsplit(d["url"]).path: d for d in dom if d.get("verified")}
+    okur = by["/zincir/okur"]
+    assert okur["how"] == "dom-execution-chain" and not okur.get("precondition"), okur
+    assert okur["chain"][0].startswith(srv + "/zincir/yazar?font=") and "zincir" in okur["note"]
+    vurgu = by["/zincir/vurguokur"]
+    assert vurgu["how"] == "dom-execution-chain" and "atayan?renk=" in vurgu["chain"][0], vurgu
+    for path in ("/zincir/temaokur", "/zincir/kendi"):
+        assert by[path]["precondition"] == "stored-source" and by[path]["conditional"], by[path]
+    assert "calismadi" in by["/zincir/temaokur"]["note"]
+    from xpars import report
+    text = report.render({"findings": [], "dom": dom, "blind_sent": [], "confirm": {}})
+    assert "DOM KOSULLU: 2" in text and "DOM DOGRULANDI: 2" in text
+    assert "kosullu dom: 2" in text
