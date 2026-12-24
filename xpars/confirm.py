@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html as html_mod
 import json
+import uuid
 import os
 import re
 import secrets
@@ -967,8 +968,9 @@ class Engine:
                 self.ctx.set_extra_http_headers({**self.auth_headers, name: hval})
             except Exception:
                 return []
+            busted = params.add_param(url, CACHE_BUST, uuid.uuid4().hex[:10])
             try:
-                first = self._run(lambda p: p.goto(url, wait_until="domcontentloaded"))
+                first = self._run(lambda p: p.goto(busted, wait_until="domcontentloaded"))
             finally:
                 try:
                     self.ctx.set_extra_http_headers(dict(self.auth_headers))
@@ -976,6 +978,11 @@ class Engine:
                     pass
             gm = self._gmark
             if gm and self._fired(first, gm):
+                again = self._run(lambda p: p.goto(busted, wait_until="domcontentloaded"))
+                if self._fired(again, gm):
+                    f["stored_after"] = True
+                    f["cache_poison"] = busted
+                    return again
                 return first
             if not gm and first:
                 return first
@@ -1293,8 +1300,16 @@ class Engine:
         if method == "HEADER" and f.get("stored_after"):
             f["severity"] = "high"
             f["how"] = "stored-header-execution"
-            f["note"] = ("saklanan: %s basligiyla gonderilen deger kaydediliyor ve basligi "
-                         "gondermeyen sonraki ziyaretcinin sayfasinda calisiyor" % f.get("param"))
+            f.pop("precondition", None)
+            if f.get("cache_poison"):
+                f["how"] = "cache-poisoning-execution"
+                f["note"] = ("onbellek zehirleme: %s basligiyla gonderilen deger yanita "
+                             "yaziliyor ve ayni adresi basliksiz isteyen ziyaretciye de "
+                             "onbellekten ayni yanit donuyor" % f.get("param"))
+            else:
+                f["note"] = ("saklanan: %s basligiyla gonderilen deger kaydediliyor ve "
+                             "basligi gondermeyen sonraki ziyaretcinin sayfasinda "
+                             "calisiyor" % f.get("param"))
         elif method == "HEADER" and f.get("header_wrap") == "refq":
             f["severity"] = "high"
             f["note"] = ("Referer adresindeki sorgu parametresi cozulup yaziliyor; saldirgan "
@@ -1302,6 +1317,9 @@ class Engine:
                          "adresine yuku koyup kurbani hedefe yonlendirir")
         elif method in ("HEADER", "COOKIE"):
             f["severity"] = "medium"
+            f["how"] = "browser-execution-conditional"
+            f["precondition"] = ("kurbanin tarayicisi bu %s degerini kendiliginden "
+                                 "gondermez" % ("basligi" if method == "HEADER" else "cerezi"))
             f["note"] = ("kurbanin tarayicisi bu %s degerini gondermez; zincir (CRLF, "
                          "cookie enjeksiyonu, onbellek zehirleme) olmadan cogu programda "
                          "gecersiz" % ("header" if method == "HEADER" else "cookie"))
@@ -2317,6 +2335,7 @@ def note_gadgets(findings):
 
 _WRITERS = {}
 HEADER_SECOND_MAX = 3
+CACHE_BUST = "xpcb"
 GADGET_SCRIPTS = 6
 _SCRIPT_SRC_RE = re.compile(r"<script\b[^>]*?\bsrc\s*=\s*[\"']?([^\"'\s>]+)", re.IGNORECASE)
 

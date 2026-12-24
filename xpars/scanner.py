@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 import html as html_mod
 import concurrent.futures as cf
 import difflib
@@ -1750,6 +1751,10 @@ def _session_cookie_map(client):
     return jar
 
 
+def _bust(url):
+    return params.add_param(url, "xpcb", uuid.uuid4().hex[:10])
+
+
 def _header_probe_value(hname, probe, wrap_kind=None):
     return transport.header_value(hname, probe, wrap_kind)
 
@@ -1762,7 +1767,7 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
 
         def send(p, _h=hname):
             try:
-                return client.get(url, headers={_h: _header_probe_value(_h, p)})
+                return client.get(_bust(url), headers={_h: _header_probe_value(_h, p)})
             except Exception:
                 return None
 
@@ -1776,7 +1781,7 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
 
             def rsend(p):
                 try:
-                    return client.get(url, headers={
+                    return client.get(_bust(url), headers={
                         "Referer": _header_probe_value("Referer", p, "refq")})
                 except Exception:
                     return None
@@ -1800,7 +1805,7 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
                 merged[_c] = p
                 hdr = "; ".join("%s=%s" % (k, v) for k, v in merged.items())
                 try:
-                    return client.get(url, headers={"Cookie": hdr}, cookies=merged)
+                    return client.get(_bust(url), headers={"Cookie": hdr}, cookies=merged)
                 except Exception:
                     return None
 

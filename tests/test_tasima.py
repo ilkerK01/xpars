@@ -5,12 +5,14 @@ import html as _h
 import json
 import re
 import threading
+import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
+from xpars import report
 from xpars import (adapt, confirm, crlf, detect, domtaint, http, params, payloads, scanner,
                    transport)
 
@@ -288,6 +290,16 @@ class H(BaseHTTPRequestHandler):
                            for u in box[-3:])
             box.append(ua)
             self._send(_page("<ul>%s</ul>" % rows))
+        elif path in ("/bulten", "/bultenkendi"):
+            host = self.headers.get("X-Forwarded-Host") or "kitaplik.example"
+            body = _page('<link rel="canonical" href="https://%s/bulten"><p>Bulten</p>' % host)
+            if path == "/bulten":
+                hit = PAGES.get(self.path)
+                if hit and time.time() - hit[0] < 4:
+                    body = hit[1]
+                else:
+                    PAGES[self.path] = (time.time(), body)
+            self._send(body)
         elif path == "/vitrin":
             self._send(_page('<a href="/ipucu?q=x">ipucu</a><a href="/jeton">form</a>'))
         elif path == "/jeton":
@@ -319,6 +331,7 @@ def srv():
 
 
 DROPS = {}
+PAGES = {}
 TOKENS = {}
 
 
@@ -644,6 +657,31 @@ def test_header_split_writes_a_page_the_browser_runs(srv):
     assert got and got[0]["how"].startswith("browser-execution"), fs
     assert "%0d%0a" in transport.target(got[0]["url"], got[0]["param"],
                                         got[0]["verified_payload"], got[0]["transport"])
+
+
+def test_header_probe_is_not_hidden_by_a_shared_cache(srv):
+    c = _client()
+    c.get(srv + "/bulten?sayi=7")
+    fs = [f for f in scanner.scan_headers(c, srv + "/bulten?sayi=7", payloads.DEFAULT,
+                                          cookie_probe=False) if f.get("working_payloads")]
+    assert fs and fs[0]["param"] == "X-Forwarded-Host", fs
+
+
+@NEEDS_PW
+def test_header_that_poisons_the_cache_is_confirmed_and_a_private_one_is_conditional(srv):
+    c = _client()
+    fs = scanner.scan_headers(c, srv + "/bulten?sayi=7", payloads.DEFAULT, cookie_probe=False)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["how"] == "cache-poisoning-execution", fs
+    assert not got[0].get("precondition") and got[0]["cache_poison"]
+    fs = scanner.scan_headers(c, srv + "/bultenkendi?sayi=7", payloads.DEFAULT,
+                              cookie_probe=False)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["precondition"] and got[0]["severity"] == "medium", fs
+    assert "KOSULLU" in report.render({"findings": got, "dom": [], "blind_sent": [],
+                                            "confirm": {"verified": 1}})
 
 
 @NEEDS_PW

@@ -224,7 +224,10 @@ def render(result):
                          "bulgular DOGRULANMAMIS adaylardir")
     disc = result.get("discovered") or []
     disc_params = sum(len(d.get("params", [])) for d in disc)
-    nconf = len([f for f in result.get("findings", []) if f.get("verified")])
+    nconf = len([f for f in result.get("findings", []) if f.get("verified")
+                 and not f.get("precondition")])
+    ncond = len([f for f in result.get("findings", []) if f.get("verified")
+                 and f.get("precondition")])
     ndconf = len([d for d in result.get("dom", []) if d.get("verified")
                   and not d.get("precondition")])
     ndcond = len([d for d in result.get("dom", []) if d.get("verified")
@@ -234,6 +237,8 @@ def render(result):
         len(result["blind_sent"]), disc_params)
     if c is not None:
         summary += "  | DOGRULANDI -> bulgu: %d  dom: %d" % (nconf, ndconf)
+        if ncond:
+            summary += "  kosullu bulgu: %d" % ncond
         if ndcond:
             summary += "  kosullu dom: %d" % ndcond
     lines.append(summary)
@@ -242,13 +247,15 @@ def render(result):
         lines.append("[KESIF-PARAM] %s (%s)" % (d.get("url", ""), d.get("method", "GET")))
         lines.append("  parametre: %s" % ", ".join(d.get("params", [])))
     allf = _sorted_findings(result)
-    confirmed = [f for f in allf if f.get("verified")]
+    confirmed = [f for f in allf if f.get("verified") and not f.get("precondition")]
+    conditional = [f for f in allf if f.get("verified") and f.get("precondition")]
     candidates = [f for f in allf if not f.get("verified")]
     ran_confirm = result.get("confirm") is not None
 
     def emit_finding(item):
         lines.append("")
-        tag = (_tick() + " [XSS-DOGRULANDI]") if item.get("verified") else "[XSS]"
+        tag = "[XSS-KOSULLU]" if item.get("verified") and item.get("precondition") \
+            else (_tick() + " [XSS-DOGRULANDI]") if item.get("verified") else "[XSS]"
         lines.append("%s %s %s" % (tag, item.get("method", "GET"), item["url"]))
         lines.append("  severity: %s  (%s)" % (item.get("severity", "high"),
                                                item.get("how", "")))
@@ -267,6 +274,8 @@ def render(result):
             lines.append("  calisan : %d payload" % len(working))
             for p in working[:5]:
                 lines.append("    %s" % p)
+        if item.get("verified") and item.get("precondition"):
+            lines.append("  onkosul : %s" % item["precondition"])
         lines.append("  kanit   : %s" % (item.get("evidence", "")[:120]))
         lines.append("  poc     : %s" % poc(item))
         pu = poc_url(item)
@@ -278,6 +287,12 @@ def render(result):
         lines.append("== DOGRULANDI: %d bulgu (tarayicida yurutuldu, FP'siz) =="
                      % len(confirmed))
         for item in confirmed:
+            emit_finding(item)
+    if conditional:
+        lines.append("")
+        lines.append("== KOSULLU: %d bulgu (tarayicida yurutuldu, tek basina somurulemez) =="
+                     % len(conditional))
+        for item in conditional:
             emit_finding(item)
     if candidates:
         if confirmed or ran_confirm:
