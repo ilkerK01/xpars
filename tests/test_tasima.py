@@ -397,6 +397,11 @@ class H(BaseHTTPRequestHandler):
                 return
             self._send(_page("<p>Amac: %s</p>" % (_h.escape(v, True) if "guvenli" in path
                                                     else v)))
+        elif path in ("/sekil", "/sekilguvenli"):
+            self._send(_page("<h3>Roman</h3><div id=\"g\"></div><script>var v = "
+                             "decodeURIComponent(location.hash.slice(1)); if (v.indexOf('<') "
+                             ">= 0) { document.getElementById('g').%s = v; }</script>"
+                             % ("textContent" if "guvenli" in path else "innerHTML")))
         elif path in ("/sonara", "/sonaraguvenli"):
             self._send(_page("<p>Arama alindi</p>"), headers={
                 "Set-Cookie": "son%s=%s; Path=/; HttpOnly" % (
@@ -936,6 +941,28 @@ def test_xml_document_and_a_firewall_that_drops_the_connection_are_confirmed(srv
     fs = scanner.scan_url(c, srv + "/bagisguvenli?amac=kitap", payloads.DEFAULT)[0]
     confirm.run(fs, [])
     assert not [f for f in fs if f.get("verified")], fs
+
+
+@NEEDS_PW
+def test_sink_reached_only_by_markup_shaped_input_gets_a_bounded_blind_try(srv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "r.json")
+    rc = cli.main(["--urls", _urls(tmp_path, [srv + "/sekil#Roman", srv + "/sekilguvenli#Roman"]),
+                   "--render", "--rps", "0", "--no-adapt", "-o", out])
+    assert rc == 0
+    with open(out, encoding="utf-8") as fh:
+        dom = json.load(fh)["dom"]
+    ok = [d for d in dom if d["url"].split("#")[0].endswith("/sekil") and d.get("verified")]
+    assert ok and ok[0]["poc"].split("#", 1)[1].startswith("<img"), dom
+    safe = [d for d in dom if "/sekilguvenli" in d["url"]]
+    assert not [d for d in safe if d.get("verified")], safe
+    assert all("_lite" not in d for d in dom)
+
+
+def _urls(tmp_path, urls):
+    p = tmp_path / "u.txt"
+    p.write_text("\n".join(urls), encoding="utf-8")
+    return str(p)
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

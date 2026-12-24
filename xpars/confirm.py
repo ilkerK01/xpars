@@ -276,6 +276,16 @@ def _dom_candidates(js_sink: bool, m: str, url_sink: bool = False) -> list[str]:
     return ((js + markup) if js_sink else (markup + js)) + uri
 
 
+LITE_KINDS = 2
+LITE_NOTE = ("calisma aninda izlemede kaynak sinke ulasmadi; sinirli kor deneme de "
+             "calismadi, statik ipucu olarak kaldi")
+
+
+def _lite_candidates(m):
+    ar = "alert(/%s/.source)" % m
+    return ["<img src=x onerror=%s>" % ar, ar, "javascript:%s" % ar]
+
+
 HASH_SOURCES = ("location.hash", "location.href", "document.url", "document.documenturi")
 SEARCH_SOURCES = ("location.search", "url.searchparams", "new urlsearchparams",
                   "location.href", "document.url")
@@ -2411,8 +2421,12 @@ class Engine:
         url_sink = any(any(u in (s or "") for u in _URL_SINKS) for s in sinks)
         m = new_marker()
         names = d.get("params") or []
-        for kind in kinds:
-            for payload in _dom_candidates(js_sink, m, url_sink):
+        lite = bool(d.pop("_lite", False))
+        for kind in kinds[:LITE_KINDS] if lite else kinds:
+            cands = _dom_candidates(js_sink, m, url_sink)
+            if lite:
+                cands = _lite_candidates(m)
+            for payload in cands:
                 self._last_target = None
                 if self._fired(self._dom_inject(base, kind, payload, names), m):
                     phase = self._phase_of(m)
@@ -2439,6 +2453,8 @@ class Engine:
                             "kullanici etkilesimi gerekir"
                     return True
         d["verified"] = False
+        if lite:
+            d["note"] = LITE_NOTE
         return False
 
     def _minimize_search(self, base, payload, names, m):
@@ -3321,6 +3337,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                         summary["stalled_pages"].append(sk)
             add_leads(leads)
         brute = []
+        lite = []
         for d in static_new:
             dp = urlsplit(d.get("url") or "")
             path = (dp.hostname, dp.path)
@@ -3334,11 +3351,16 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
             sinks_l = " ".join(d.get("sinks") or []).lower()
             if path in observed and all(k in _TAINT_COVERED for k in kinds) \
                     and "eval" not in sinks_l:
-                d["note"] = ("calisma aninda izlemede kaynak sinke ulasmadi; "
-                             "statik ipucu olarak kaldi")
+                d["_lite"] = True
+                lite.append(d)
                 continue
             brute.append(d)
+        brute = brute + lite
         brute = brute[:dom_brute_cap] if dom_brute_cap else brute
+        for d in lite:
+            if d not in brute:
+                d.pop("_lite", None)
+                d["note"] = LITE_NOTE
         summary["dom_candidates"] = len(brute) + summary["taint_hits"]
         for d in brute:
             k = static_key(d)
