@@ -526,6 +526,63 @@ record.
 - **Hints in HTML comments.** `name=value` pairs found in comments (`<!-- debug=1 -->`)
   are added to the page's URL during `--discover` and the result is scanned again.
 
+## Forms, filters and chained flows
+
+- **Form filling.** Fields are filled with a value that fits them: the `pattern` or
+  `placeholder` when present, otherwise a sample for the input type (e-mail, phone,
+  number, URL, date). `select` and radio fields are sent with each of their options
+  (at most 6 per field, 8 combinations per form), because a server often prints a
+  free-text field only for one choice. Hidden fields and tokens are read again from
+  the form's page right before the form is scanned (one extra GET per form).
+- **Multi-step forms.** When a submitted value is only carried forward (hidden field,
+  encoded), the next form in the response is submitted with it, up to 3 steps. The
+  finding records `form_chain` and the browser replays the same steps.
+- **Values that must keep a format.** When the server rejects the probe (400/422) but
+  accepts the original value, the payload is placed around the original value
+  (`value@payload`, new line, prefix, suffix).
+- **Characters deleted after the check.** If one character is removed from the value
+  after the filter ran, it is placed inside the keywords the filter looks for
+  (`<scr_ipt>`, `<_script`), so the filter sees no keyword and the page gets one
+  (`char-drop-bypass`). A URL scheme that is removed once is nested
+  (`javasjavascript:cript:`).
+- **Cache.** Header, cookie and referrer probes carry a cache-buster parameter (`xpcb`),
+  so a shared cache cannot hide the reflection. A header finding that still runs when
+  the same address is loaded without the header is reported as
+  `cache-poisoning-execution`. A header or cookie finding without such a carrier is
+  `browser-execution-conditional` (`[XSS-KOSULLU]`, `medium`): the script ran, but the
+  attacker needs a way to set that header in the victim's browser.
+- **Sandboxed frames.** Script that only ran in a frame with an opaque origin
+  (`sandbox` without `allow-same-origin`) is not counted as confirmed; the finding
+  keeps `sandboxed: true`.
+- **Stored values.** `--stored` first sends one plain marker per parameter and looks
+  for it on the other pages, with the same cookie jar, so a value kept in a cookie or
+  session and printed elsewhere is seen too. Payloads are then sent only to the
+  parameters whose marker came back (at most 12 flows), and each one is checked on the
+  page that printed it.
+- **Same-origin script gadgets.** A GET endpoint that answers with JavaScript and
+  writes a parameter into it is remembered. It is used as `<script src>` on pages whose
+  CSP allows `'self'`, and through `../` when a page builds a script path from a
+  parameter (`/static/lang/` + value + `.js`).
+- **XML documents.** For `application/xml` and similar answers, well-formed payloads
+  with the XHTML namespace are tried first
+  (`<x:script xmlns:x="http://www.w3.org/1999/xhtml">`).
+- **Firewalls that drop the connection.** A navigation that gets no answer at all
+  counts as blocked. When most candidates are blocked, payloads with rarely filtered
+  event handlers (`ontoggle`, `onanimationstart`, ...) are tried with `confirm` and
+  `prompt` as well.
+
+## DOM flows behind a trigger
+
+Besides flows that run on load, the tracer scrolls the page (IntersectionObserver and
+scroll listeners), waits for timers started by a click, fires `hashchange` with the
+prefix the page expects (`#ay-...`), follows `import()` of a parameter, puts query
+parameters into the referrer address, and sends string messages in the shape the
+`message` handler splits (`command|value`). A static source-to-sink hint that the
+tracer could not follow with a plain marker gets a bounded blind try (3 payloads per
+source), because some sinks only react to markup-shaped input (old jQuery selectors).
+During `--discover`, parameter names are also mined from up to 4 same-origin external
+scripts per page, including names built by joining strings.
+
 ## Safety
 
 - `--scope` allowlist, `--exclude` denylist. `europa.eu` and `unesco.org` are refused by
