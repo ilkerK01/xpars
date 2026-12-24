@@ -300,6 +300,9 @@ class H(BaseHTTPRequestHandler):
                 else:
                     PAGES[self.path] = (time.time(), body)
             self._send(body)
+        elif path in ("/onizleme", "/onizlemeacik"):
+            box = ' sandbox="allow-scripts"' if path == "/onizleme" else ""
+            self._send(_page('<iframe%s srcdoc="%s"></iframe>' % (box, _h.escape(v, True))))
         elif path == "/vitrin":
             self._send(_page('<a href="/ipucu?q=x">ipucu</a><a href="/jeton">form</a>'))
         elif path == "/jeton":
@@ -682,6 +685,15 @@ def test_header_that_poisons_the_cache_is_confirmed_and_a_private_one_is_conditi
     assert got and got[0]["precondition"] and got[0]["severity"] == "medium", fs
     assert "KOSULLU" in report.render({"findings": got, "dom": [], "blind_sent": [],
                                             "confirm": {"verified": 1}})
+
+
+@NEEDS_PW
+def test_script_that_only_runs_in_an_opaque_sandbox_is_not_confirmed(srv):
+    fs = _scan(srv + "/onizleme?q=Merhaba")["findings"]
+    confirm.run(fs, [])
+    assert fs and not [f for f in fs if f.get("verified")], fs
+    assert [f for f in fs if f.get("sandboxed") and "opak" in f["note"]], fs
+    assert _confirmed(srv + "/onizlemeacik?q=Merhaba")
 
 
 @NEEDS_PW

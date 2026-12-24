@@ -310,7 +310,9 @@ _INIT_SCRIPT = r"""
 (() => {
   window.__xd = window.__xd || [];
   const rec = (t, m) => {
-    try { window.__xd.push({type: t, message: String(m), phase: window.__xdphase || 'auto'}); } catch(e){}
+    let og = '';
+    try { og = String(self.origin); } catch(e){}
+    try { window.__xd.push({type: t, message: String(m), phase: window.__xdphase || 'auto', o: og}); } catch(e){}
     try {
       const op = window.opener;
       if (op && op !== window && op.__xd) op.__xd.push({type: t, message: String(m), phase: op.__xdphase || 'auto'});
@@ -557,6 +559,7 @@ class Engine:
         self._pp_seen = {}
         self._gadget_cache = {}
         self._hdr_second = 0
+        self._opaque = []
         self._csp_seen = []
         self._struct = {}
         self.n_dead_frames = 0
@@ -873,6 +876,10 @@ class Engine:
                     seen_idx[k] = 0
                 for d in prog[seen_idx.get(k, 0):]:
                     msg = d.get("message", "")
+                    if d.get("o") == "null" and fr != page.main_frame:
+                        if len(self._opaque) < 200:
+                            self._opaque.append(msg)
+                        continue
                     msgs.append(msg)
                     self._phase.setdefault(msg, d.get("phase", "auto"))
                 seen_idx[k] = len(prog)
@@ -1116,6 +1123,7 @@ class Engine:
     def _confirm_with(self, f, m, method) -> bool:
         self._csp_seen = []
         self._hdr_second = 0
+        self._opaque = []
         if f.get("probe") == "clobber":
             if self._dom_gadgets(f, m, method):
                 return True
@@ -1201,6 +1209,11 @@ class Engine:
         if self._csp_seen:
             f["csp"] = self._csp_seen[-1][:300]
         f["verified"] = False
+        if self._fired(self._opaque, m):
+            f["sandboxed"] = True
+            f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+                ("betik yalniz korumali cercevede (opak koken) calisti; sitenin kokenine, "
+                 "cerezlerine ve sayfasina erisemez")
         return False
 
     def _attr_gadgets(self, url):
