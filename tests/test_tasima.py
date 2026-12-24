@@ -384,6 +384,8 @@ class H(BaseHTTPRequestHandler):
             ham = qs.get("ham", [""])[0] == "1" and path == "/ipucu"
             self._send(_page("<p>%s</p><!-- gelistirici: ham=1 ile kacissiz cikti -->"
                              % (v if ham else _h.escape(v, True))))
+        elif path.startswith("/dom2/"):
+            self._send(_page(DOM2.get(path[6:], "yok")))
         elif path.startswith("/dom/"):
             self._send(_page(DOM.get(path[5:], "yok")))
         elif path.startswith("/zincir/"):
@@ -401,6 +403,37 @@ def srv():
 
 
 DROPS = {}
+_G = '<div id="g"></div>'
+_IO = ('<div style="height:3000px"></div>' + _G + "<script>new IntersectionObserver("
+       "function(k,i){if(!k[0].isIntersecting)return;i.disconnect();k[0].target.%s="
+       "new URLSearchParams(location.search).get('dipnot');})"
+       ".observe(document.getElementById('g'));</script>")
+_AY = (_G + "<script>window.onhashchange=function(){var m=/^#ay-(.+)$/.exec(location.hash);"
+       "if(m)document.getElementById('g').%s=decodeURIComponent(m[1]);};</script>")
+_GELEN = (_G + "<script>if(document.referrer){var q=new URL(document.referrer).searchParams"
+          ".get('q');if(q)document.getElementById('g').%s=q+' ile geldiniz';}</script>")
+DOM2 = {
+    "kaydir": _IO % "innerHTML",
+    "kaydirguvenli": _IO % "textContent",
+    "ay": _AY % "innerHTML",
+    "ayguvenli": _AY % "textContent",
+    "gelen": _GELEN % "innerHTML",
+    "gelenguvenli": _GELEN % "textContent",
+    "tikla": ('<ul><li id="ac" style="cursor:pointer">Eseri goster</li></ul>' + _G +
+              "<script>document.getElementById('ac').onclick=function(){"
+              "var h=unescape(location.hash.substring(1));setTimeout(function(){"
+              "document.getElementById('g').innerHTML='<figure>'+h+'</figure>';},500);};"
+              "</script>"),
+    "modul": ("<script>var m=new URLSearchParams(location.search).get('m')||'/x.js';"
+              "import(m).catch(function(){});</script>"),
+    "modulguvenli": ("<script>var m=new URLSearchParams(location.search).get('m')||'';"
+                     "import(/^\\/[a-z]+\\.js$/.test(m)?m:'/x.js').catch(function(){});"
+                     "</script>"),
+    "boru": (_G + "<script>addEventListener('message',function(o){"
+             "if(typeof o.data!=='string')return;var i=o.data.indexOf('|');"
+             "if(o.data.slice(0,i)==='guncelle')"
+             "document.getElementById('g').innerHTML=o.data.slice(i+1);});</script>"),
+}
 BASVURU = ('<form method="post" action="/basvuru2"><input name="ad" required>'
            '<button>Ileri</button></form>')
 PAGES = {}
@@ -716,6 +749,37 @@ def test_filter_bypasses_fire_in_the_browser(srv):
     assert _confirmed(srv + "/yayin?web=https://yayin.example/")
     assert _confirmed(srv + "/salon?ad=mavi")
     assert not _confirmed(srv + "/salonguvenli?ad=mavi")
+
+
+def test_string_message_shapes_and_hash_prefixes_are_mined():
+    sh = domtaint.mine_msg_shapes([DOM2["boru"]])
+    assert sh[0] == "guncelle|" + domtaint.MSG_SLOT, sh
+    assert domtaint.fill_shape(sh[0], "P") == "guncelle|P"
+    assert domtaint.hash_prefixes(DOM2["ay"]) == ["ay-"]
+    assert domtaint.inject_url("http://a/b", ("h", "#ay-"), "P") == "http://a/b#ay-P"
+    assert not domtaint.hash_prefixes("var x = 1;")
+
+
+@NEEDS_PW
+def test_dom_flows_behind_scroll_click_hashchange_import_referrer_and_string_messages(srv):
+    urls = {"kaydir": "?dipnot=kaynakca", "kaydirguvenli": "?dipnot=kaynakca",
+            "tikla": "#salon-1", "modul": "?m=/x.js", "modulguvenli": "?m=/x.js"}
+    got = {}
+    with confirm.Engine(timeout=8.0) as eng:
+        for name in DOM2:
+            url = "%s/dom2/%s%s" % (srv, name, urls.get(name, ""))
+            eng.begin(url)
+            got[name] = [o for o in eng.taint_page(url) if o.get("verified")]
+            eng.end()
+    for name in DOM2:
+        if name.endswith("guvenli"):
+            assert not got[name], (name, got[name])
+        else:
+            assert got[name], name
+    assert got["ay"][0]["poc"].split("#", 1)[1].startswith("ay-")
+    assert got["gelen"][0]["sources"] == ["document.referrer:q"]
+    assert got["modul"][0]["sinks"] == ["import"]
+    assert "guncelle|PAYLOAD" in got["boru"][0]["note"]
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

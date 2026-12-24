@@ -340,14 +340,47 @@ _INIT_SCRIPT = r"""
     Object.defineProperty(window, 'onbeforeunload', {get(){return null;}, set(){}, configurable:true});
     const oa = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function(t, f, o){
-      if (String(t||'').toLowerCase() === 'beforeunload') return;
+      const tl = String(t||'').toLowerCase();
+      if (tl === 'beforeunload') return;
+      if (tl === 'scroll') { try { window.__xdio = 1; } catch(e){} }
       return oa.call(this, t, f, o);
     };
+  } catch(e){}
+  try {
+    const IO = window.IntersectionObserver;
+    if (IO && !IO.__xd) {
+      const ob = IO.prototype.observe;
+      IO.prototype.observe = function(t){
+        try { window.__xdio = 1; (window.__xdiot = window.__xdiot || []).push(t); } catch(e){}
+        return ob.apply(this, arguments);
+      };
+      IO.__xd = 1;
+    }
   } catch(e){}
   try { Object.defineProperty(navigator, 'webdriver', {get:()=>false, configurable:true}); } catch(e){}
   try { window.print = function(){}; } catch(e){}
 })();
 """
+
+_SCROLL_JS = r"""
+async () => {
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ts = (window.__xdiot || []).slice(0, 12);
+  for (const t of ts) {
+    try { t.scrollIntoView({block: 'center'}); } catch(e){}
+    await nap(70);
+  }
+  const h = Math.max(document.documentElement ? document.documentElement.scrollHeight : 0,
+                     document.body ? document.body.scrollHeight : 0);
+  const step = Math.max(200, Math.floor(innerHeight * 0.8));
+  let n = 0;
+  for (let y = 0; y <= h && n < 10; y += step, n++) { scrollTo(0, y); await nap(50); }
+  scrollTo(0, h);
+  await nap(120);
+}
+"""
+IMPORT_CALL_RE = re.compile(r"(?<![\w$.])import\s*\(\s*(?![\"'`)])")
+IMPORT_NAMES = 4
 
 _FORM_NEXT_JS = r"""
 () => {
@@ -818,6 +851,15 @@ class Engine:
     def _on_crash(self, *_):
         self._crashed = True
 
+    def _scroll_through(self, page):
+        try:
+            if not page.evaluate("() => !!window.__xdio"):
+                return False
+            page.evaluate(_SCROLL_JS)
+        except Exception:
+            return False
+        return True
+
     def _extend_wait(self, page, var, cap):
         try:
             left = float(page.evaluate("() => (window.%s || 0) - performance.now()" % var) or 0)
@@ -915,6 +957,8 @@ class Engine:
                     break
             if not msgs:
                 self._extend_wait(page, "__xdt", 4500)
+                _drain()
+            if not msgs and self._scroll_through(page):
                 _drain()
             if hashnav:
                 try:
@@ -1608,6 +1652,7 @@ class Engine:
             except Exception:
                 pass
             if not suffix:
+                self._scroll_through(page)
                 for fr in self._live(page.frames):
                     try:
                         fr.evaluate(_TRIGGER_JS, plan.prefix)
@@ -1615,6 +1660,7 @@ class Engine:
                         pass
                 try:
                     page.wait_for_timeout(400)
+                    self._extend_wait(page, "__xdti", 2500)
                 except Exception:
                     pass
             self._collect(page, vals, seen_names)
@@ -1660,10 +1706,15 @@ class Engine:
                                      else url, "source": list(wr["source"])})
         return plan, target, domtaint.hits_from(plan, recs, navs, errs, target), framework
 
-    def _observe_secondary(self, url, do_path, do_ref):
+    def _observe_secondary(self, url, do_path, do_ref, names=None):
         plan = domtaint.Plan(url, [], common=False)
         cp = plan.canary("p", "path") if do_path else ""
         cr = plan.canary("r", "referrer") if do_ref else ""
+        rq = ""
+        if cr:
+            rnames = list(dict.fromkeys(list(names or [])[:10] + list(transport.REFERER_PARAMS)))
+            rq = "?" + "&".join("%s=%s" % (quote(n, safe=""), plan.canary("r", "referrer:" + n))
+                                for n in rnames[:16])
         host = (urlsplit(url).hostname or "")
         cons, errs, navs, vals, names = [], [], [], [], []
         page = self._new_page()
@@ -1687,7 +1738,7 @@ class Engine:
             page.on("pageerror", lambda e: errs.append(str(e)))
             page.on("dialog", lambda d: _safe_dismiss(d))
             if cr:
-                att = domtaint.ATTACKER + "/" + cr
+                att = domtaint.ATTACKER + "/" + cr + rq
                 page.route(domtaint.ATTACKER + "/**", lambda rt: rt.fulfill(
                     status=200, content_type="text/html",
                     body=domtaint.attacker_page(target)))
@@ -1708,6 +1759,24 @@ class Engine:
                 pass
         recs = domtaint.records(vals, cons)
         return domtaint.hits_from(plan, recs, navs, errs, target)
+
+    def _import_hits(self, url, names, hits):
+        scripts = getattr(self, "_obs_scripts", None) or {}
+        text = "\n".join(str(v)[:200000] for v in scripts.values())
+        if not IMPORT_CALL_RE.search(text):
+            return []
+        have = {h["source"] for h in hits if h["sink"] in domtaint.SCRIPT_URL_SINKS}
+        try:
+            own = [k for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+        except Exception:
+            own = []
+        out = []
+        for n in list(dict.fromkeys(own + list(names or [])))[:IMPORT_NAMES]:
+            src = ("q", n)
+            if src not in have:
+                out.append({"sink": "import", "source": src, "snippet": "", "canary": "",
+                            "phase": "auto", "spec": True, "whole": True})
+        return out
 
     def _store_plan(self, url):
         info = getattr(self, "_store_info", None)
@@ -1774,7 +1843,7 @@ class Engine:
         recs = domtaint.records(vals, cons)
         return domtaint.hits_from(plan, recs, [], errs, target)
 
-    def _load_plan(self, plan, target, init=None):
+    def _load_plan(self, plan, target, init=None, hashfire=False):
         cons, errs, vals, names = [], [], [], []
         page = self._new_page()
         try:
@@ -1786,6 +1855,12 @@ class Engine:
             page.on("dialog", lambda d: _safe_dismiss(d))
             page.goto(target, wait_until="domcontentloaded")
             self._settle(page, self.dom_wait)
+            if hashfire:
+                try:
+                    page.evaluate(_HASH_JS)
+                    page.wait_for_timeout(150)
+                except Exception:
+                    pass
             for fr in self._live(page.frames):
                 try:
                     fr.evaluate(_TRIGGER_JS, plan.prefix)
@@ -1897,6 +1972,17 @@ class Engine:
                 h["keep"] = tail
         return [h for h in hits if h.get("keep")]
 
+    def _observe_hashpre(self, url):
+        text = "\n".join(str(v)[:200000]
+                         for v in (getattr(self, "_obs_scripts", None) or {}).values())
+        hits = []
+        for pre in domtaint.hash_prefixes(text):
+            plan = domtaint.Plan(url, [], common=False)
+            c = plan.canary("h", "#" + pre)
+            target = domtaint.inject_url(url, ("h", "#" + pre), c)
+            hits.extend(self._load_plan(plan, target, hashfire=True))
+        return hits
+
     def _observe_pp(self, url):
         info = getattr(self, "_store_info", None) or {}
         text = "\n".join([info.get("text") or ""]
@@ -1972,6 +2058,9 @@ class Engine:
         if kind == "r":
             target = url.split("#")[0]
             att = domtaint.ATTACKER + "/?" + domtaint.frag_quote(payload).replace("'", "%27")
+            if str(name).startswith("referrer:"):
+                att = domtaint.ATTACKER + "/?" + quote(str(name)[9:], safe="") + "=" + \
+                    quote(payload, safe="")
 
             def nav(p):
                 p.route(domtaint.ATTACKER + "/**", lambda rt: rt.fulfill(
@@ -2025,7 +2114,8 @@ class Engine:
             ref_rt = ref_rt or self._obs_ref
         if static_path or static_ref or ref_rt:
             try:
-                sec = self._observe_secondary(page_url, static_path, static_ref or ref_rt)
+                sec = self._observe_secondary(page_url, static_path, static_ref or ref_rt,
+                                              names)
             except Exception:
                 sec = []
             seen_k = {(h["sink"], h["source"]) for h in hits}
@@ -2039,7 +2129,7 @@ class Engine:
             seen_k = {(h["sink"], h["source"]) for h in hits}
             hits = hits + [h for h in st_hits if (h["sink"], h["source"]) not in seen_k]
         for extra_fn in (self._observe_struct, self._observe_pp, self._observe_keep,
-                         self._observe_name):
+                         self._observe_name, self._observe_hashpre):
             try:
                 more_hits = extra_fn(page_url)
             except Exception as e:
@@ -2049,6 +2139,10 @@ class Engine:
             if more_hits:
                 seen_k = {(h["sink"], h["source"]) for h in hits}
                 hits = hits + [h for h in more_hits if (h["sink"], h["source"]) not in seen_k]
+        try:
+            hits = hits + self._import_hits(page_url, names, hits)
+        except Exception:
+            pass
         html_hits = [h for h in hits if domtaint.sink_class(h["sink"]) == "html"
                      and h["source"][0] not in ("p", "r", "l", "e", "c")]
         esc = {}
@@ -2185,10 +2279,11 @@ class Engine:
                                      "enjeksiyon, alt alan adindan cerez yazma ya da degeri "
                                      "URL'den dolduran baska bir sayfa)" % _src_label(src))
                     elif src[0] == "r":
+                        rn = str(src[1])[9:] if str(src[1]).startswith("referrer:") else ""
                         notes.append("document.referrer kaynakli: saldirgan sayfa "
                                      "<meta name=referrer content=unsafe-url> ile "
-                                     "%s/?<payload> adresinden hedefe yonlendirir"
-                                     % domtaint.ATTACKER)
+                                     "%s/?%s<payload> adresinden hedefe yonlendirir"
+                                     % (domtaint.ATTACKER, (rn + "=") if rn else ""))
                     elif src[0] == "p":
                         notes.append("yol kaynakli: payload URL yolunun son parcasina eklenir")
                     if notes:
@@ -2197,6 +2292,8 @@ class Engine:
                     th["sonuc"] = "dogrulandi"
                     th["faz"] = phase
                     break
+            if h.get("spec") and not lead.get("verified"):
+                continue
             out.append(lead)
         self._taint_skipped = skipped
         trace["atlanan"] = skipped
@@ -2464,7 +2561,9 @@ def _src_label(src):
     return {"q": "query:" + str(name), "f": "fragment-route:" + str(name),
             "h": "location.hash", "k": "location.hash:" + str(name),
             "s": "location.search",
-            "w": "window.name", "p": "location.pathname", "r": "document.referrer",
+            "w": "window.name", "p": "location.pathname",
+            "r": "document.referrer" + ((":" + str(name)[9:])
+                                        if str(name).startswith("referrer:") else ""),
             "l": "localStorage:%s" % name, "e": "sessionStorage:%s" % name,
             "c": "cerez:%s" % name,
             "j": "query:%s" % _struct_label(name),

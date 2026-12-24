@@ -944,7 +944,57 @@ def mine_msg_shapes(sources):
             shapes.append(sh)
         if len(shapes) >= MSG_SHAPES_MAX:
             break
-    return shapes[:MSG_SHAPES_MAX]
+    return (_msg_strings(text) + shapes)[:MSG_SHAPES_MAX]
+
+
+MSG_DELIM_RE = re.compile(
+    r"\.(?:indexOf|lastIndexOf|split)\(\s*(['\"])([^A-Za-z0-9\s'\"\\]{1,3})\1")
+MSG_HEAD_RE = re.compile(r"\.startsWith\(\s*(['\"])([^'\"\n]{1,24})\1")
+MSG_WORD_RE = re.compile(
+    r"(?:===?|\bcase)\s*(['\"])([A-Za-z][\w\-.]{1,24})\1"
+    r"|(['\"])([A-Za-z][\w\-.]{1,24})\3\s*===?")
+MSG_TYPE_WORDS = frozenset(("string", "object", "function", "undefined", "number", "boolean",
+                            "symbol", "bigint"))
+MSG_STRINGS_MAX = 5
+
+
+def _msg_strings(text):
+    delims = list(dict.fromkeys(m.group(2) for m in MSG_DELIM_RE.finditer(text)))
+    heads = list(dict.fromkeys(m.group(2) for m in MSG_HEAD_RE.finditer(text)))
+    words = []
+    for m in MSG_WORD_RE.finditer(text):
+        w = m.group(2) or m.group(4)
+        if w not in words and w not in MSG_TYPE_WORDS and not MSG_DENY_RE.search(w):
+            words.append(w)
+    out = []
+    for d in delims[:2]:
+        for w in words[:3]:
+            out.append(w + d + MSG_SLOT)
+    for hd in heads[:2]:
+        if not MSG_DENY_RE.search(hd):
+            out.append(hd + MSG_SLOT)
+    return out[:MSG_STRINGS_MAX]
+
+
+HASH_PRE_RES = (
+    re.compile(r"/\^#((?:[\w\-=:!]|\\/){1,24})[(\[.]"),
+    re.compile(r"['\"]#([\w\-=:!/]{1,24})['\"]"),
+    re.compile(r"hash[^;\n]{0,80}\.(?:startsWith|indexOf)\(\s*['\"]([\w\-=:!/]{2,24})['\"]"),
+)
+HASH_PRE_MAX = 3
+
+
+def hash_prefixes(text):
+    t = text or ""
+    if "hash" not in t:
+        return []
+    out = []
+    for rx in HASH_PRE_RES:
+        for m in rx.finditer(t):
+            p = m.group(1).replace("\\/", "/")
+            if p and p not in out and not p.startswith("/") and not p.startswith("!/"):
+                out.append(p)
+    return out[:HASH_PRE_MAX]
 
 
 MSG_NUM_RE = re.compile(r"([A-Za-z_$][\w$]{0,30})\s*(?:\]\s*)?===?\s*(\d{1,6}|true|false)\b")
@@ -1014,6 +1064,8 @@ def msg_denied(sources):
 def fill_shape(shape, value):
     if shape == MSG_SLOT:
         return value
+    if isinstance(shape, str) and MSG_SLOT in shape:
+        return shape.replace(MSG_SLOT, value if isinstance(value, str) else json.dumps(value))
     if isinstance(shape, dict):
         return {k: fill_shape(v, value) for k, v in shape.items()}
     if isinstance(shape, list):
@@ -1225,7 +1277,7 @@ ATTACKER_HOST = "xpars-origin.invalid"
 ATTACKER_ANY_RE = re.compile(r"^https?://(?:[^/?#]*[.@])?xpars-origin\.invalid(?::\d+)?(?:[/?#]|$)")
 ATTACKER_JS_RE = re.compile(r"^https?://(?:[^/?#]*[.@])?xpars-origin\.invalid(?::\d+)?/"
                             r"[^#]*?(xq[0-9a-f]{6,24}qx)")
-SCRIPT_URL_SINKS = ("src", "setAttribute:src", "setAttribute:href")
+SCRIPT_URL_SINKS = ("src", "setAttribute:src", "setAttribute:href", "import")
 FETCH_SINKS = ("fetch", "xhr.open")
 
 
@@ -1497,7 +1549,9 @@ def inject_url(url, source, payload):
         return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query,
                            route + "?" + urlencode(pairs, quote_via=quote, safe="")))
     if kind == "h":
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query, payload))
+        pre = str(name)[1:] if str(name).startswith("#") else ""
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, parts.query,
+                           pre + payload))
     if kind == "s":
         return urlunsplit((parts.scheme, parts.netloc, parts.path,
                            quote(payload, safe="/:()'!*,;=?@$~[]{}|^\\&+."), frag))
