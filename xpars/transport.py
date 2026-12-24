@@ -81,6 +81,24 @@ def keep_specs(value):
     return [{"k": "keep", "post": KEEP_SEP + value}, {"k": "keep", "pre": value}]
 
 
+REJECT_CODES = (400, 404, 409, 412, 415, 422, 500)
+_MAIL_RE = re.compile(r"[^@\s]+@([^@\s]+\.[^@\s]+)")
+
+
+def format_specs(value, status):
+    v = value or ""
+    if not v or status not in REJECT_CODES or urlish(v) or len(v) > 200:
+        return []
+    out = []
+    m = _MAIL_RE.fullmatch(v)
+    if m:
+        out.append({"k": "keep", "post": "@" + m.group(1)})
+    out.append({"k": "keep", "pre": v + "\n"})
+    out.append({"k": "keep", "pre": v})
+    out.append({"k": "keep", "post": v})
+    return out
+
+
 def char_specs(content_type="", body=""):
     out = [{"k": "url", "n": n} for n in URL_DEPTHS]
     out.append({"k": "wide"})
@@ -165,6 +183,9 @@ def label(spec):
         return ("yukun onune %d karakter dolgu konur; denetim yalniz ilk kismi okuyor"
                 % int(spec.get("n") or 0))
     if k == "keep":
+        if (spec.get("pre") or "").endswith("\n"):
+            return ("deger dogrulamadan gecsin diye ozgun deger korunur, yuk yeni satirdan "
+                    "sonra eklenir (satir bazli denetim)")
         return "deger dogrulamadan gecsin diye ozgun deger korunur, yuk %s eklenir" % (
             "onune" if spec.get("post") else "arkasina")
     if k == "mb":

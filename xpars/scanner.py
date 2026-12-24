@@ -1449,6 +1449,7 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
     if (mode == "dead" and pr.get("why") == "yansima-yok") or (mode == "normal"
                                                                 and not pr.get("refs")):
         specs += transport.keep_specs(orig)
+        specs += transport.format_specs(orig, pr.get("status"))
     if (reflected or (mode == "normal" and pr.get("reachable"))) \
             and not all(cm.get(c) for c in "<\"'"):
         specs += transport.char_specs(pr.get("ctfull") or "", pr.get("body") or "")

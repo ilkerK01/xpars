@@ -321,6 +321,15 @@ class H(BaseHTTPRequestHandler):
         elif path in ("/onizleme", "/onizlemeacik"):
             box = ' sandbox="allow-scripts"' if path == "/onizleme" else ""
             self._send(_page('<iframe%s srcdoc="%s"></iframe>' % (box, _h.escape(v, True))))
+        elif path in ("/eposta", "/epostaguvenli", "/il", "/ilguvenli"):
+            x = qs.get("d", [""])[0]
+            ok = re.search(r"@[a-z0-9-]+\.[a-z]+$", x) if path.startswith("/eposta") \
+                else re.search(r"^[A-Za-z]+$", x, re.M)
+            if not ok:
+                self._send("Gecersiz deger", 400)
+            else:
+                self._send(_page("<p>Kayit: %s</p>" % (
+                    _h.escape(x, True) if path.endswith("guvenli") else x)))
         elif path == "/vitrin2":
             self._send(_page('<a href="/randevu">r</a><a href="/sikayet">s</a>'
                              '<a href="/basvuru">b</a>'))
@@ -637,6 +646,18 @@ def test_multi_step_form_finding_fires_in_the_browser(srv):
     confirm.run(fs, [])
     got = [f for f in fs if f.get("verified")]
     assert got and got[0]["form_chain"] == 1, fs
+
+
+def test_value_that_must_keep_its_format_is_probed_around_the_original(srv):
+    fs = [f for f in _scan(srv + "/eposta?d=okur@ornek.example")["findings"]
+          if f.get("working_payloads")]
+    assert fs and fs[0]["transport"] == {"k": "keep", "post": "@ornek.example"}, fs
+    fs = [f for f in _scan(srv + "/il?d=Bursa")["findings"] if f.get("working_payloads")]
+    assert fs and fs[0]["transport"]["pre"] == "Bursa\n", fs
+    assert not [f for f in _scan(srv + "/epostaguvenli?d=okur@ornek.example")["findings"]
+                if f.get("working_payloads")]
+    assert not [f for f in _scan(srv + "/ilguvenli?d=Bursa")["findings"]
+                if f.get("working_payloads")]
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():
