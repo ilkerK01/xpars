@@ -10,6 +10,8 @@ import requests
 
 from . import runlog, waf
 
+DROP_RETRY_FREE = 6
+
 LOCAL_ERRORS = (requests.exceptions.InvalidHeader, requests.exceptions.InvalidURL,
                 requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema,
                 requests.exceptions.URLRequired, UnicodeError, ValueError, TypeError)
@@ -88,6 +90,8 @@ class Client:
         self.delay = delay
         self.jitter = jitter
         self.retries = retries
+        self._path_ok = set()
+        self._path_drop = {}
         self.max_bytes = max_bytes
         self.verbose = verbose
         self._logfh = None
@@ -251,6 +255,18 @@ class Client:
                 calm = 0
             self._rate_calm[host] = calm
 
+    def _drop_ok(self, url):
+        pk = _host_path(url)
+        with self._rlock:
+            self._path_ok.add(pk)
+
+    def _drop_seen(self, url):
+        pk = _host_path(url)
+        with self._rlock:
+            n = self._path_drop.get(pk, 0) + 1
+            self._path_drop[pk] = n
+            return pk in self._path_ok and n > DROP_RETRY_FREE
+
     def _adapt(self, url, status, resp=None):
         if not self.adapt:
             return
@@ -337,7 +353,10 @@ class Client:
             except Exception as exc:
                 last = exc
                 self._log(method, url, "err: " + type(exc).__name__, t0)
-                self._adapt(url, None)
+                if attempt == 0:
+                    self._adapt(url, None)
+                if self._drop_seen(url):
+                    break
                 continue
             if resp.status_code == 429:
                 if self._rate_wait(url, resp, waits) is not None:
@@ -365,6 +384,7 @@ class Client:
                 time.sleep(wait)
                 continue
             self._read_capped(resp)
+            self._drop_ok(url)
             self._adapt(url, resp.status_code, resp)
             self._log(method, url, resp.status_code, t0, resp)
             pause = self.delay

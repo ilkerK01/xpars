@@ -157,6 +157,19 @@ class H(BaseHTTPRequestHandler):
             x = unquote(mat.group(2))
             self._send(_page("<p>Tur: %s</p>" % (x if mat.group(1) == "/mat"
                                                  else _h.escape(x, True))))
+        elif path in ("/kopar", "/kopartam"):
+            DROPS[path] = DROPS.get(path, 0) + 1
+            low = v.lower()
+            bad = ("alert", "<script", "onerror", "onload") if path == "/kopar" else ("<", "\"", "'")
+            if any(k in low for k in bad):
+                DROPS["kesilen" + path] = DROPS.get("kesilen" + path, 0) + 1
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(2)
+                except Exception:
+                    pass
+                return
+            self._send(_page("<p>Sonuc: %s</p>" % v))
         elif path in ("/b64", "/b64guvenli"):
             try:
                 x = base64.b64decode(v + "=" * (-len(v) % 4)).decode("utf-8", "replace")
@@ -280,6 +293,9 @@ def srv():
     threading.Thread(target=s.serve_forever, daemon=True).start()
     yield "http://127.0.0.1:%d" % s.server_address[1]
     s.shutdown()
+
+
+DROPS = {}
 
 
 def _client():
@@ -463,6 +479,22 @@ def test_form_transport_finding_fires_in_the_browser(srv):
                               values=vals)
     confirm.run(fs, [])
     assert not [f for f in fs if f.get("verified")]
+
+
+def test_connection_dropping_filter_is_bypassed_within_a_bound(srv):
+    DROPS.clear()
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    fs = scanner.scan(c, [srv + "/kopar?q=kitap"], threads=1,
+                      payloads_list=payloads.DEFAULT)["findings"]
+    assert fs and fs[0]["working_payloads"], fs
+    assert not any(k in fs[0]["working_payloads"][0].lower()
+                   for k in ("alert", "<script", "onerror", "onload"))
+    assert DROPS["kesilen/kopar"] <= scanner.DROP_MAX + http.DROP_RETRY_FREE + 2, DROPS
+    fs = scanner.scan(c, [srv + "/kopartam?q=kitap"], threads=1,
+                      payloads_list=payloads.DEFAULT)["findings"]
+    assert not [f for f in fs if f.get("working_payloads")]
+    assert DROPS["kesilen/kopartam"] <= scanner.DROP_MAX + http.DROP_RETRY_FREE + 2, DROPS
+    assert fs and fs[0]["waf"] == "connection-dropped" and "elle incele" in fs[0]["note"], fs
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

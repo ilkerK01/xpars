@@ -180,14 +180,15 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
         box["sent"] += 1
         st["sent"] = box["sent"]
         cache[p] = pr
-        soft = pr is None or getattr(pr, "status_code", None) == 429
+        dropw = pr is None and bool(box.get("drop_waf"))
+        soft = (pr is None and not dropw) or getattr(pr, "status_code", None) == 429
         is_block = _blocked_resp(pr, base_code)
         if is_block:
             box["run"] += 1
-            if pr is not None:
+            if pr is not None or dropw:
                 box["blocked"] += 1
             if host is not None:
-                if pr is not None:
+                if pr is not None or dropw:
                     _WAF_T[host] = time.time()
                 if use_adapt and not soft and not box.get("mute"):
                     fam = adapt.family(p)
@@ -217,9 +218,27 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
         return any(_payload_landed(body, p, c, require_tag=require_tag, ct=ct) for c in ctxs)
 
     def main_streak(pr):
-        if not _is_block(pr, base_code):
+        if pr is None:
+            box["drops"] = box.get("drops", 0) + 1
+            if box["drops"] == DROP_CHECK and canary is not None \
+                    and not box.get("drop_waf"):
+                alive = send(canary)
+                if alive is not None and not _is_block(alive, base_code):
+                    box["drop_waf"] = True
+                    st["drop_waf"] = True
+                    box["streak"] += box["drops"] - 1
+                else:
+                    st["host_down"] = True
+                    box["main"] = False
+                    return
+            if not box.get("drop_waf"):
+                return
+        elif not _is_block(pr, base_code):
             box["streak"] = 0
+            box["drops"] = 0
             return
+        else:
+            box["drops"] = 0
         box["streak"] += 1
         if cut_at and box["streak"] >= cut_at and not main_work:
             st["waf_cutoff"] = box["streak"]
@@ -341,7 +360,8 @@ def _probe_payloads(client, send, payloads_list, contexts, char_map, evade,
                 box["sent"] += 1
                 st["sent"] = box["sent"]
                 st["scout_probes"] = st.get("scout_probes", 0) + 1
-                soft = pr is None or getattr(pr, "status_code", None) == 429
+                soft = (pr is None and not box.get("drop_waf")) \
+                    or getattr(pr, "status_code", None) == 429
                 if not (is_block and soft):
                     adapt.learn(host, text, is_block)
                 scout.probe_feedback(is_block)
@@ -386,6 +406,50 @@ _SCOUT_POOLS = {}
 
 def _blocked_resp(pr, base_code):
     return pr is None or _is_block(pr, base_code)
+
+
+DROP_CHECK = 4
+DROP_MAX = 48
+
+
+def _drop_guard(send, box=None):
+    box = box if box is not None else {"n": 0, "ok": 0}
+
+    def guarded(p):
+        if box["n"] >= DROP_MAX and box["ok"]:
+            box["cut"] = True
+            return None
+        r = send(p)
+        if r is None:
+            box["n"] += 1
+        else:
+            box["ok"] += 1
+        return r
+
+    guarded.drops = box
+    return guarded
+
+
+def _drop_finding(f, pr, method, url, param, mk, send):
+    box = getattr(send, "drops", None)
+    if not box or not box.get("ok") or box.get("n", 0) < DROP_CHECK:
+        return f
+    note = ("sunucu bazi yuklerde baglantiyi kesiyor (%d kez)%s; elle incele"
+            % (box["n"], ", bu parametrede denemeler yarida birakildi"
+               if box.get("cut") else ""))
+    if f is None:
+        if pr is None or pr.get("mode") != "normal" or not pr.get("refs"):
+            return None
+        f = _finding(method, url, param, pr["refs"], pr["char_map"], [], pr["status"],
+                     pr["body"], pr.get("marker", mk))
+        f["how"] = "reflected-behind-waf"
+        f["severity"] = "low"
+        f["confidence"] = "behind-waf"
+    if not f.get("working_payloads"):
+        f["waf"] = "connection-dropped"
+        f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + note
+        f["drop_blocked"] = box["n"]
+    return f
 
 
 _JS_ESC_RE = re.compile(r"\\u00([0-9a-fA-F]{2})|\\x([0-9a-fA-F]{2})")
@@ -1358,8 +1422,10 @@ def _weak(f):
 
 
 def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
-                    mk_send=None, method="GET", orig=None, form=False):
+                    mk_send=None, method="GET", orig=None, form=False, drops=None):
     if pr is None:
+        return None
+    if drops is not None and drops.get("n", 0) >= DROP_MAX:
         return None
     if orig is None:
         orig = transport.original(url, name)
@@ -1389,6 +1455,7 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
                     return client.get(transport.target(url, name, p, _s))
                 except Exception:
                     return None
+        tsend = _drop_guard(tsend, drops)
         pr2 = _probe_reflection(tsend, mk2, False, allow_shape=False,
                                 orig_blocked=orig_blocked)
         if pr2 is None or pr2.get("mode") == "dead":
@@ -1434,6 +1501,7 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
             except Exception:
                 return None
 
+        send = _drop_guard(send)
         pr = _probe_reflection(send, mk, recall, orig_blocked=orig_blocked)
         if pr is not None and retry:
             pr["retry"] = True
@@ -1461,7 +1529,8 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 and not (f is not None and f.get("working_payloads")):
             pair_cands.append((name, pr))
         if not recall and _weak(f):
-            tf = _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked)
+            tf = _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
+                                 drops=send.drops)
             if tf is not None and (f is None or not _weak(tf)):
                 f = tf
         if f is None and not recall:
@@ -1470,6 +1539,7 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 f = _clobber_finding("GET", url, name, mk, cl)
                 _log_param({"mode": "clobber", "status": cl["status"]}, "GET", url, name,
                            "bulgu", f, working=[])
+        f = _drop_finding(f, pr, "GET", url, name, mk, send)
         if f is not None:
             findings.append(f)
         elif hpp:
@@ -1580,6 +1650,7 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
             except Exception:
                 return None
 
+        send = _drop_guard(send)
         pr = _probe_reflection(send, mk, recall)
         f = _build_finding(pr, method, action, name, mk,
                            payloads_list, send, client, evade, recall)
@@ -1608,7 +1679,8 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
                 return tsend
             tf = _transport_pass(client, action, name, pr, payloads_list, evade, None,
                                  mk_send=mk_send, method=method,
-                                 orig=_field_default(name, values), form=True)
+                                 orig=_field_default(name, values), form=True,
+                                 drops=send.drops)
             if tf is not None and (f is None or not _weak(tf)):
                 f = tf
         if f is None and not recall and not json_body:
@@ -1617,6 +1689,7 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
                 f = _clobber_finding(method, action, name, mk, cl)
                 _log_param({"mode": "clobber", "status": cl["status"]}, method, action,
                            name, "bulgu", f, working=[])
+        f = _drop_finding(f, pr, method, action, name, mk, send)
         if f is not None:
             f["form_fields"] = list(fields)
             f["form_values"] = {n: _field_default(n, values) for n in fields}
