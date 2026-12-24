@@ -130,7 +130,13 @@ class H(BaseHTTPRequestHandler):
         m = re.search(r'name="belge"; filename="([^"\r\n]*)"', raw)
         name = unquote(m.group(1)) if m else ""
         form = parse_qs(raw, keep_blank_values=True)
-        if path in ("/formb64", "/formb64guvenli"):
+        if path == "/jeton":
+            m2 = re.match(r"^t(\d+)$", form.get("jeton", [""])[0])
+            if not m2 or not TOKENS.get("alt", 0) <= int(m2.group(1)) <= TOKENS.get("son", 0):
+                self._send("Gecersiz istek", 403)
+            else:
+                self._send(_page("<p>Konu: %s</p>" % form.get("konu", [""])[0]))
+        elif path in ("/formb64", "/formb64guvenli"):
             v = form.get("veri", [""])[0]
             try:
                 x = base64.b64decode(v + "=" * (-len(v) % 4)).decode("utf-8", "replace")
@@ -282,6 +288,16 @@ class H(BaseHTTPRequestHandler):
                            for u in box[-3:])
             box.append(ua)
             self._send(_page("<ul>%s</ul>" % rows))
+        elif path == "/vitrin":
+            self._send(_page('<a href="/ipucu?q=x">ipucu</a><a href="/jeton">form</a>'))
+        elif path == "/jeton":
+            TOKENS["son"] = TOKENS.get("son", 0) + 1
+            if qs.get("eskit"):
+                TOKENS["alt"] = TOKENS["son"] + 1
+            self._send(_page('<form method="post" action="/jeton">'
+                             '<input type="hidden" name="jeton" value="t%d">'
+                             '<input name="konu"><button>Yolla</button></form>'
+                             % TOKENS["son"]))
         elif path in ("/ipucu", "/ipucuguvenli"):
             ham = qs.get("ham", [""])[0] == "1" and path == "/ipucu"
             self._send(_page("<p>%s</p><!-- gelistirici: ham=1 ile kacissiz cikti -->"
@@ -303,6 +319,7 @@ def srv():
 
 
 DROPS = {}
+TOKENS = {}
 
 
 def _client():
@@ -515,6 +532,34 @@ def test_blocked_parameter_stops_the_extra_passes(srv):
                       payloads_list=payloads.DEFAULT)["findings"]
     assert not [f for f in fs if f.get("working_payloads")]
     assert DROPS["engel/imza"] <= scanner.BLOCK_MAX + 40, DROPS
+
+
+def test_form_token_is_refreshed_from_its_page_at_scan_time(srv):
+    c = _client()
+    c.get(srv + "/jeton")
+    stale = {"jeton": "t%d" % TOKENS["son"], "konu": ""}
+    c.get(srv + "/jeton?eskit=1")
+    fs, _ = scanner.scan_form(c, srv + "/jeton", ["jeton", "konu"], payloads.DEFAULT,
+                              values=dict(stale))
+    assert not [f for f in fs if f.get("working_payloads")]
+    fs, _ = scanner.scan_form(c, srv + "/jeton", ["jeton", "konu"], payloads.DEFAULT,
+                              values=dict(stale), page=srv + "/jeton")
+    hit = [f for f in fs if f["param"] == "konu" and f.get("working_payloads")]
+    assert hit and hit[0]["form_values"]["jeton"] != stale["jeton"], fs
+
+
+def test_crawl_with_thorough_keeps_targets_added_after_the_crawl(srv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "r.json")
+    rc = cli.main(["-u", srv + "/vitrin", "--crawl", "2", "--thorough", "--no-confirm",
+                   "--rps", "0", "--no-adapt", "-o", out])
+    assert rc == 0
+    with open(out, encoding="utf-8") as fh:
+        data = json.load(fh)
+    hint = [f for f in data["findings"] if "ham=1" in f["url"] and f["param"] == "q"]
+    assert hint and hint[0]["confidence"] == "confirmed", data["findings"]
+    form = [f for f in data["findings"] if f["method"] == "POST" and f["param"] == "konu"]
+    assert form and form[0]["confidence"] == "confirmed", data["findings"]
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

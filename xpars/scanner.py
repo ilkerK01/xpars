@@ -1626,9 +1626,16 @@ def _scan_param_name(client, url, payloads_list, evade, orig_blocked):
 
 
 def scan_form(client, action, fields, payloads_list=None, blind=None, evade=False,
-              json_body=False, multipart=False, values=None, recall=False, files=None):
+              json_body=False, multipart=False, values=None, recall=False, files=None,
+              page=None):
     findings = []
     blind_sent = []
+    if page and not json_body:
+        from . import crawl as _crawl
+        fresh = _crawl.fresh_values(client, page, action, fields)
+        if fresh:
+            values = dict(values or {})
+            values.update(fresh)
     method = "POST-JSON" if json_body else "POST"
     for name in ([] if json_body else list(files or [])):
         mk = payloads.marker()
@@ -2518,7 +2525,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                                     item["fields"], payloads_list, blind, evade,
                                     False, multipart or bool(item.get("multipart")),
                                     item.get("values"), recall,
-                                    item.get("files"))] = ("POST", item)
+                                    item.get("files"), item.get("page"))] = ("POST", item)
         total = len(futures)
         done = 0
         for fut in cf.as_completed(futures):

@@ -335,6 +335,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     continue
                 if form.get("method") == "post":
                     page_posts.append({"action": action, "fields": fields, "values": {},
+                                       "page": url,
                                        "files": files,
                                        "multipart": bool(form.get("multipart"))})
                 elif not fields:

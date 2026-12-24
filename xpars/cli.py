@@ -900,6 +900,11 @@ def _main(argv=None):
                 dom_list.append(r)
         if args.header_scan or args.path_scan:
             get_scan_list = list(all_endpoints)
+            _have = set(get_scan_list)
+            for _t in targets:
+                if _t not in _have:
+                    _have.add(_t)
+                    get_scan_list.append(_t)
         else:
             get_scan_list = list(targets)
     else:

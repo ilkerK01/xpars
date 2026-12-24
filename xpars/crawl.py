@@ -22,6 +22,36 @@ CRAWLABLE_EXT = {"", "html", "htm", "php", "asp", "aspx", "jsp", "do", "action",
 META_REFRESH_RE = re.compile(r"url\s*=\s*['\"]?([^'\";]+)", re.I)
 
 
+def fresh_values(client, page, action, fields):
+    try:
+        resp = client.get(page)
+    except Exception:
+        return None
+    if resp is None or "html" not in (resp.headers.get("Content-Type", "") or "").lower():
+        return None
+    parser = _Parser()
+    try:
+        parser.feed(resp.text)
+    except Exception:
+        pass
+    want = set(fields or [])
+    best = None
+    for form in parser.forms:
+        if form.get("method") != "post":
+            continue
+        target = refine.safe_join(page, form["action"] or page)
+        target = target.split("#")[0] if target else None
+        if target != action:
+            continue
+        if want and not (want & set(form["fields"])):
+            continue
+        if best is None or len(want & set(form["fields"])) > len(want & set(best["fields"])):
+            best = form
+    if best is None:
+        return None
+    return {k: v for k, v in (best.get("values") or {}).items() if v}
+
+
 class _Parser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -203,6 +233,7 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
                     action = action.split("#")[0] if action else None
                     if action and _in_scope(action, seed_hosts, seed_rdns, mode, scope):
                         forms_out.append({"action": action, "fields": form["fields"],
+                                          "page": url,
                                           "values": form.get("values", {}),
                                           "files": form.get("files") or [],
                                           "multipart": bool(form.get("multipart"))})
