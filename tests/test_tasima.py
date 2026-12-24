@@ -8,7 +8,7 @@ import threading
 import time
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import pytest
 
@@ -353,6 +353,19 @@ class H(BaseHTTPRequestHandler):
             x = _h.escape(x.replace("'", "\\'"), True)
             self._send('<!doctype html><html><body onload="baslat(\'%s\')">'
                        '<script>function baslat(a){}</script><p>Salon</p></body></html>' % x)
+        elif path in ("/sonara", "/sonaraguvenli"):
+            self._send(_page("<p>Arama alindi</p>"), headers={
+                "Set-Cookie": "son%s=%s; Path=/; HttpOnly" % (
+                    "g" if path.endswith("guvenli") else "",
+                    quote(qs.get("ara", [""])[0], safe=""))})
+        elif path in ("/gecmis", "/gecmisguvenli"):
+            jar = dict(x.strip().split("=", 1) for x in
+                       (self.headers.get("Cookie") or "").split(";") if "=" in x)
+            if path == "/gecmis":
+                self._send(_page("<p>Son: %s</p>" % unquote(jar.get("son", ""))))
+            else:
+                self._send(_page("<p>Son: %s</p>" % _h.escape(unquote(jar.get("song", "")),
+                                                              True)))
         elif path == "/vitrin2":
             self._send(_page('<a href="/randevu">r</a><a href="/sikayet">s</a>'
                              '<a href="/basvuru">b</a>'))
@@ -780,6 +793,35 @@ def test_dom_flows_behind_scroll_click_hashchange_import_referrer_and_string_mes
     assert got["gelen"][0]["sources"] == ["document.referrer:q"]
     assert got["modul"][0]["sinks"] == ["import"]
     assert "guncelle|PAYLOAD" in got["boru"][0]["note"]
+
+
+def test_value_kept_per_visitor_and_shown_on_another_page_is_traced_with_plain_markers(srv):
+    from xpars import stored
+    c = _client()
+    calls = []
+    real = c.request
+
+    def spy(method, url, **kw):
+        calls.append(url)
+        return real(method, url, **kw)
+    c.request = spy
+    fs, sent = stored.run(c, [srv + "/sonara?ara=siir", srv + "/sonaraguvenli?ara=siir",
+                              srv + "/eposta?d=okur@ornek.example"], [],
+                          [srv + "/gecmis", srv + "/gecmisguvenli"], max_inject=1)
+    hit = [f for f in fs if f["url"].endswith("/gecmis") and f["how"] == "stored"]
+    assert hit and hit[0]["source_url"].endswith("/sonara?ara=siir"), fs
+    assert not [f for f in fs if f["url"].endswith("/gecmisguvenli") and f["how"] == "stored"]
+    assert len(calls) < 70, len(calls)
+
+
+@NEEDS_PW
+def test_per_visitor_stored_value_fires_after_the_source_request_is_replayed(srv):
+    from xpars import stored
+    fs, _ = stored.run(_client(), [srv + "/sonara?ara=siir", srv + "/sonaraguvenli?ara=siir"],
+                       [], [srv + "/gecmis", srv + "/gecmisguvenli"], max_inject=1)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert [f["url"].rsplit("/", 1)[1] for f in got] == ["gecmis"], fs
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

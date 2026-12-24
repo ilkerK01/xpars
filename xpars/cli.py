@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.parse import parse_qsl, urlsplit
 
-from . import (adapt as payload_adapt, blind, burp, confirm, crawl, dirscan,
+from . import (adapt as payload_adapt, blind, burp, confirm, crawl, detect, dirscan,
                discover as discover_mod, domtaint, http, memguard, params as paramlib, passive, payloads, refine, render, report,
                runlog, scanner, scope, session as session_mod, state as state_mod, stored,
                waf)
@@ -137,6 +137,8 @@ def _dedup_forms(forms):
 
 
 DISCOVER_LITE = 8
+DISCOVER_SCRIPTS = 4
+DISCOVER_SCRIPT_CACHE = 400
 
 
 def build_parser():
@@ -754,6 +756,7 @@ def _main(argv=None):
                 sample.append(u)
             added_targets = []
             added_posts = []
+            js_names = {}
             for u in sample:
                 wl_u = wl
                 mined = []
@@ -761,6 +764,21 @@ def _main(argv=None):
                 try:
                     page_text = client.get(u).text
                     mined = domtaint.mine_param_names(page_text)
+                    for js_u in detect.script_srcs(page_text)[:DISCOVER_SCRIPTS]:
+                        js_abs = refine.safe_join(u, js_u)
+                        if not js_abs or refine.host(js_abs) != refine.host(u):
+                            continue
+                        if js_abs not in js_names:
+                            if len(js_names) >= DISCOVER_SCRIPT_CACHE:
+                                continue
+                            try:
+                                js_names[js_abs] = domtaint.mine_param_names(
+                                    client.get(js_abs).text[:400000], limit=30)
+                            except Exception:
+                                js_names[js_abs] = []
+                        for jn in js_names[js_abs]:
+                            if jn not in mined:
+                                mined.append(jn)
                     fixed = domtaint.mine_param_values(page_text)[1]
                     hints = domtaint.mine_comment_hints(page_text)
                     have = set(paramlib.injectable(u))

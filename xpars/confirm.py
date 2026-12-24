@@ -1160,7 +1160,14 @@ class Engine:
             smethod = (f.get("source_method") or "GET").upper()
             surl = f.get("source_url", url)
             sname = f.get("param", name)
-            if smethod == "POST":
+            if smethod == "POST" and f.get("form_fields"):
+                fvals = f.get("form_values") or {}
+                pairs = [[n, (payload if n == sname else fvals.get(n, "1"))]
+                         for n in f["form_fields"]]
+                self._run(lambda p: (p.goto("about:blank"),
+                                     p.evaluate(_FORM_POST_MULTI_JS, [surl, pairs])),
+                          interact=False)
+            elif smethod == "POST":
                 self._run(lambda p: (p.goto("about:blank"),
                                      p.evaluate(_FORM_POST_JS, [surl, sname, payload])),
                           interact=False)
