@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
-from xpars import confirm, crlf, detect, domtaint, http, params, payloads, scanner, transport
+from xpars import (adapt, confirm, crlf, detect, domtaint, http, params, payloads, scanner,
+                   transport)
 
 NEEDS_PW = pytest.mark.skipif(not confirm.available(), reason="playwright yok")
 VISITS = []
@@ -157,6 +158,12 @@ class H(BaseHTTPRequestHandler):
             x = unquote(mat.group(2))
             self._send(_page("<p>Tur: %s</p>" % (x if mat.group(1) == "/mat"
                                                  else _h.escape(x, True))))
+        elif path == "/imza":
+            if re.search(r"[<>\"'`(]|on\w+\s*=|script|alert", v, re.I):
+                DROPS["engel/imza"] = DROPS.get("engel/imza", 0) + 1
+                self._send("Request blocked", 403)
+            else:
+                self._send(_page("<p>Sonuc: %s</p>" % v))
         elif path in ("/kopar", "/kopartam"):
             DROPS[path] = DROPS.get(path, 0) + 1
             low = v.lower()
@@ -483,6 +490,8 @@ def test_form_transport_finding_fires_in_the_browser(srv):
 
 def test_connection_dropping_filter_is_bypassed_within_a_bound(srv):
     DROPS.clear()
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
     c = http.Client(timeout=5, rps=0, adapt=False)
     fs = scanner.scan(c, [srv + "/kopar?q=kitap"], threads=1,
                       payloads_list=payloads.DEFAULT)["findings"]
@@ -495,6 +504,17 @@ def test_connection_dropping_filter_is_bypassed_within_a_bound(srv):
     assert not [f for f in fs if f.get("working_payloads")]
     assert DROPS["kesilen/kopartam"] <= scanner.DROP_MAX + http.DROP_RETRY_FREE + 2, DROPS
     assert fs and fs[0]["waf"] == "connection-dropped" and "elle incele" in fs[0]["note"], fs
+
+
+def test_blocked_parameter_stops_the_extra_passes(srv):
+    DROPS.clear()
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    fs = scanner.scan(c, [srv + "/imza?q=kitap"], threads=1,
+                      payloads_list=payloads.DEFAULT)["findings"]
+    assert not [f for f in fs if f.get("working_payloads")]
+    assert DROPS["engel/imza"] <= scanner.BLOCK_MAX + 40, DROPS
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

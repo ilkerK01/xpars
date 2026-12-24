@@ -412,8 +412,11 @@ DROP_CHECK = 4
 DROP_MAX = 48
 
 
+BLOCK_MAX = 48
+
+
 def _drop_guard(send, box=None):
-    box = box if box is not None else {"n": 0, "ok": 0}
+    box = box if box is not None else {"n": 0, "ok": 0, "blk": 0}
 
     def guarded(p):
         if box["n"] >= DROP_MAX and box["ok"]:
@@ -424,10 +427,19 @@ def _drop_guard(send, box=None):
             box["n"] += 1
         else:
             box["ok"] += 1
+            if "base" not in box:
+                box["base"] = getattr(r, "status_code", None)
+            elif _is_block(r, box["base"]):
+                box["blk"] = box.get("blk", 0) + 1
         return r
 
     guarded.drops = box
     return guarded
+
+
+def _spent(send):
+    box = getattr(send, "drops", None) or {}
+    return box.get("blk", 0) >= BLOCK_MAX or (box.get("n", 0) >= DROP_MAX and box.get("ok"))
 
 
 def _drop_finding(f, pr, method, url, param, mk, send):
@@ -1446,6 +1458,9 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
         specs = transport.form_specs(specs)
     fallback = None
     for spec in specs[:TRANSPORT_MAX]:
+        if drops is not None and (drops.get("blk", 0) >= BLOCK_MAX
+                                  or drops.get("n", 0) >= DROP_MAX):
+            break
         mk2 = payloads.marker()
         if mk_send is not None:
             tsend = mk_send(spec)
@@ -1511,13 +1526,13 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 blocked_out.append(name)
         f = _build_finding(pr, "GET", url, name, mk,
                            payloads_list, send, client, evade, recall)
-        if f is not None and _weak(f) and not f.get("waf_cutoff"):
+        if f is not None and _weak(f) and not f.get("waf_cutoff") and not _spent(send):
             tm = _repair_mode(send, mk, pr) or _strip_mode(send, mk, pr)
             if tm is not None:
                 f = _tag_finding(url, name, mk, tm)
                 _log_param({"mode": "tag", "status": tm["status"]}, "GET", url, name,
                            "bulgu", f, working=tm["working"])
-        if f is None and not recall:
+        if f is None and not recall and not _spent(send):
             tm = (_tag_mode(send, mk, pr, payloads_list) or _sanitizer_mode(send, mk, pr)
                   or _repair_mode(send, mk, pr) or _strip_mode(send, mk, pr))
             if tm is not None:
@@ -1528,12 +1543,12 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 pr.get("contexts") or ()) and (pr.get("char_map") or {}).get("\\") \
                 and not (f is not None and f.get("working_payloads")):
             pair_cands.append((name, pr))
-        if not recall and _weak(f):
+        if not recall and _weak(f) and not _spent(send):
             tf = _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
                                  drops=send.drops)
             if tf is not None and (f is None or not _weak(tf)):
                 f = tf
-        if f is None and not recall:
+        if f is None and not recall and not _spent(send):
             cl = _clobber_probe(send, mk, pr)
             if cl is not None:
                 f = _clobber_finding("GET", url, name, mk, cl)
@@ -1654,20 +1669,20 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
         pr = _probe_reflection(send, mk, recall)
         f = _build_finding(pr, method, action, name, mk,
                            payloads_list, send, client, evade, recall)
-        if f is not None and _weak(f) and not f.get("waf_cutoff"):
+        if f is not None and _weak(f) and not f.get("waf_cutoff") and not _spent(send):
             tm = _repair_mode(send, mk, pr) or _strip_mode(send, mk, pr)
             if tm is not None:
                 f = _tag_finding(action, name, mk, tm, method)
                 _log_param({"mode": "tag", "status": tm["status"]}, method, action, name,
                            "bulgu", f, working=tm["working"])
-        if f is None and not recall:
+        if f is None and not recall and not _spent(send):
             tm = (_tag_mode(send, mk, pr, payloads_list) or _sanitizer_mode(send, mk, pr)
                   or _repair_mode(send, mk, pr) or _strip_mode(send, mk, pr))
             if tm is not None:
                 f = _tag_finding(action, name, mk, tm, method)
                 _log_param({"mode": "tag", "status": tm["status"]}, method, action, name,
                            "bulgu", f, working=tm["working"])
-        if not recall and not json_body and _weak(f):
+        if not recall and not json_body and _weak(f) and not _spent(send):
             def mk_send(spec, _n=name):
                 def tsend(p):
                     body = {x: (transport.field(spec, p) if x == _n
@@ -1683,7 +1698,7 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
                                  drops=send.drops)
             if tf is not None and (f is None or not _weak(tf)):
                 f = tf
-        if f is None and not recall and not json_body:
+        if f is None and not recall and not json_body and not _spent(send):
             cl = _clobber_probe(send, mk, pr)
             if cl is not None:
                 f = _clobber_finding(method, action, name, mk, cl)
