@@ -617,6 +617,13 @@ def _main(argv=None):
                                dedup=not args.no_dedup, collapse_numbers=args.aggressive_dedup)
         all_endpoints = full
         post_forms = _dedup_forms(post_forms)
+        if args.urls_file or args.url:
+            have = set(targets)
+            kept = [u for u in permitted if u not in have]
+            if kept:
+                targets = list(targets) + kept
+                print("[kesif] listedeki %d adres gezginin sinirindan bagimsiz hedefte tutuldu"
+                      % len(kept))
         print("[kesif] %d ham uc -> %d temiz -> %d parametreli hedef, %d POST form"
               % (len(collected), len(full), len(targets), len(post_forms)))
         if disc_cache:
@@ -755,6 +762,17 @@ def _main(argv=None):
                     page_text = client.get(u).text
                     mined = domtaint.mine_param_names(page_text)
                     fixed = domtaint.mine_param_values(page_text)[1]
+                    hints = domtaint.mine_comment_hints(page_text)
+                    have = set(paramlib.injectable(u))
+                    hint_u = u
+                    for hk, hv in hints.items():
+                        if hk not in have:
+                            hint_u = paramlib.add_param(hint_u, hk, hv)
+                    if hint_u != u and have and dmethod == "GET":
+                        targets = list(targets) + [hint_u]
+                        added_targets.append(hint_u)
+                        print("[kesif-param] %s -> yorumdaki ipucu ile yeniden taranacak: %s"
+                              % (u, ", ".join("%s=%s" % kv for kv in hints.items())))
                     if mined:
                         wl_u = mined + [w for w in wl if w not in set(mined)]
                 except Exception:

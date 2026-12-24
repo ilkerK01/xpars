@@ -235,8 +235,8 @@ def _enclosing_special(low, idx):
 URI_ATTRS = ("href", "src", "action", "formaction", "data", "poster",
              "background", "cite", "longdesc", "xlink:href")
 
-_EXEC_TOKENS = (r"(?:alert|confirm|prompt|eval|Function|setTimeout|setInterval"
-                r"|fromCharCode|\[\s*[\"'/]|`)")
+_EXEC_TOKENS = (r"(?:(?:alert|confirm|prompt|eval|Function|setTimeout|setInterval"
+                r"|fromCharCode)(?![A-Za-z0-9_])|\[\s*[\"'/]|`)")
 
 JS_SCRIPT_TYPES = ("", "text/javascript", "application/javascript", "module",
                    "text/ecmascript", "application/ecmascript", "text/jscript",
@@ -297,8 +297,57 @@ def _js_string_quote(s):
             continue
         if c in "\"'`":
             q = c
+        elif c == "/" and _regex_can_start(s, i):
+            end = _regex_end(s, i)
+            if end < 0:
+                return JS_REGEX
+            i = end + 1
+            continue
         i += 1
     return q
+
+
+JS_REGEX = "/re"
+_RE_PREV = "(,=:[!&|?{};+-*%<>~^"
+_RE_WORDS = ("return", "typeof", "case", "in", "of", "void", "delete", "throw", "new",
+             "do", "else", "yield", "await")
+
+
+def _regex_can_start(s, i):
+    j = i - 1
+    while j >= 0 and s[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return True
+    if s[j] in _RE_PREV:
+        return True
+    if s[j].isalpha():
+        k = j
+        while k >= 0 and (s[k].isalnum() or s[k] in "_$"):
+            k -= 1
+        return s[k + 1:j + 1] in _RE_WORDS
+    return False
+
+
+def _regex_end(s, i):
+    n = len(s)
+    k = i + 1
+    cls = False
+    while k < n:
+        c = s[k]
+        if c == "\\":
+            k += 2
+            continue
+        if c in "\n\r":
+            return k
+        if c == "[":
+            cls = True
+        elif c == "]":
+            cls = False
+        elif c == "/" and not cls:
+            return k
+        k += 1
+    return -1
 
 
 def _attr_breaks(tail, quote):
@@ -608,8 +657,9 @@ def breaks_survive(payload, char_map):
         if ">" in p and not char_map.get(">", False):
             return False
         return True
-    if '"' in p or "'" in p:
-        if char_map.get('"', False) or char_map.get("'", False):
+    q0 = next((c for c in p if c in "\"'"), None)
+    if q0 is not None:
+        if char_map.get(q0, False):
             return True
         return p[:1] == "\\" and bool(char_map.get("\\", False))
     return True
@@ -678,6 +728,14 @@ def _script_quote_breaks(body, p):
                     return True
                 start = i + len(p)
                 continue
+            if q == JS_REGEX:
+                k = p.find("/")
+                while k > 0 and p[k - 1] == "\\":
+                    k = p.find("/", k + 1)
+                if k >= 0 and _EXEC_RE.search(p[k:]):
+                    return True
+                start = i + len(p)
+                continue
             if q is None or (q == "`" and "${" in p and _EXEC_RE.search(p)):
                 return True
             if q in p and _unescaped_quote(body, i, p, q):
@@ -742,6 +800,49 @@ def _handler_attr_real(body, p, handler_txt):
         start = i + 1
 
 
+_OPEN_TAG_IN = re.compile(r"<[A-Za-z]")
+_CALL_HINT_RE = re.compile(r"\(|`|\bthrow\b|javascript:|location\s*=|&#0*40;|&#x0*28;|&lpar;"
+                           r"|\\x28|\\u0028|%28", re.IGNORECASE)
+
+
+def _breaks_out(body, p):
+    low = _ascii_lower(body)
+    m = _OPEN_TAG_IN.search(p)
+    k = m.start() if m else len(p)
+    start = 0
+    while True:
+        i = body.find(p, start)
+        if i < 0:
+            return False
+        if _enclosing_special(low, i + k) is None:
+            return True
+        start = i + 1
+
+
+def enclosing_element(body, marker):
+    low = _ascii_lower(body)
+    idx = low.find(marker.lower())
+    best = None
+    best_pos = -1
+    while idx >= 0:
+        for opener, closer, kind in SPECIAL:
+            if kind == "comment":
+                continue
+            start = low.rfind(opener, 0, idx)
+            if start < 0:
+                continue
+            close = low.find(closer, start + len(opener))
+            if close != -1 and close < idx:
+                continue
+            if start > best_pos:
+                best_pos = start
+                best = opener[1:]
+        if best:
+            return best
+        idx = low.find(marker.lower(), idx + 1)
+    return best
+
+
 def payload_lands(body, payload, context=None):
     p = payload.strip()
     if len(p) < 4:
@@ -756,13 +857,16 @@ def payload_lands(body, payload, context=None):
     strict = context in NEEDS_BREAKOUT
     has_breakout = "</" in p or "-->" in p or "--!>" in p
     land_tag = has_breakout if strict else has_tag
-    if context == "script" and p in body and _script_quote_breaks(body, p):
-        return True
-    if p in body and (land_tag or (breaks and not strict)):
-        if context == "script":
-            if _script_quote_breaks(body, p):
+    if context == "script" and p in body:
+        if has_tag:
+            if "</script" in p.lower() and _breaks_out(body, p):
                 return True
-        else:
+        elif _script_quote_breaks(body, p):
+            return True
+    if strict:
+        return has_breakout and _breaks_out(body, p)
+    if context != "script" and p in body and (land_tag or (breaks and not strict)):
+        if not has_tag or _breaks_out(body, p):
             return True
     tag_name, handler_txt, scheme = _payload_signature(p)
     if handler_txt and not tag_name and p in body \
@@ -770,10 +874,17 @@ def payload_lands(body, payload, context=None):
         if _handler_attr_real(body, p, handler_txt):
             return True
     if tag_name and handler_txt and not strict:
-        rx = re.compile("<" + re.escape(tag_name) + r"[^<>]*?" + re.escape(handler_txt)
+        rx = re.compile("<" + re.escape(tag_name) + r"(?:[\s/][^<>]*?)?(?<=[\s/\"'])"
+                        + re.escape(handler_txt)
                         + r"\s*=\s*[\"'`]?[^<>]*?" + _EXEC_TOKENS, re.IGNORECASE)
+        low_body = _ascii_lower(body)
         for mm in rx.finditer(body):
             if _ENTITY_IN_RE.search(mm.group(0)):
+                continue
+            if _enclosing_special(low_body, mm.start()) is not None:
+                continue
+            te = body.find(">", mm.end())
+            if not _CALL_HINT_RE.search(body[mm.start():te if te >= 0 else mm.end() + 200]):
                 continue
             hp = mm.group(0).lower().find(handler_txt)
             st = _attr_state(mm.group(0)[:hp]) if hp > 0 else ("", None, None, False)
@@ -781,9 +892,12 @@ def payload_lands(body, payload, context=None):
                 continue
             return True
     if tag_name and scheme and not strict:
-        rx = re.compile("<" + re.escape(tag_name) + r"[^<>\"'&]*javascript:", re.IGNORECASE)
-        if rx.search(body):
-            return True
+        rx = re.compile("<" + re.escape(tag_name) + r"[\s/][^<>\"'&]*javascript:",
+                        re.IGNORECASE)
+        low_body = _ascii_lower(body)
+        for mm in rx.finditer(body):
+            if _enclosing_special(low_body, mm.start()) is None:
+                return True
     if scheme and not tag_name and context in ("uri", None):
         uri = "|".join(re.escape(a) for a in URI_ATTRS)
         rx = re.compile(r"<([a-zA-Z][\w:-]*)[^<>]*?(" + uri + r")\s*=\s*[\"']?\s*"

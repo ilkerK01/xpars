@@ -6,7 +6,7 @@ import shlex
 import sys
 from urllib.parse import quote
 
-from . import params
+from . import params, transport
 
 SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
@@ -26,7 +26,7 @@ def poc(f):
     name = f.get("param", "")
     if method == "GET":
         try:
-            target = params.set_param(url, name, payload)
+            target = transport.target(url, name, payload, f.get("transport"), f.get("hpp"))
         except Exception:
             target = url
         return "curl -gsk " + _q(target)
@@ -106,7 +106,7 @@ def poc_url(f):
     name = f.get("param", "")
     if method in ("GET", "CSTI-GET"):
         try:
-            return params.set_param(url, name, payload)
+            return transport.target(url, name, payload, f.get("transport"), f.get("hpp"))
         except Exception:
             return None
     if method == "PATH":

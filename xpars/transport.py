@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import base64
+import re
+from urllib.parse import parse_qsl, quote, unquote, urlsplit
+
+from . import domtaint, params
+
+WIDE = {"<": "\uff1c", ">": "\uff1e", '"': "\uff02", "'": "\uff07",
+        "(": "\uff08", ")": "\uff09", "`": "\uff40"}
+MB_CHARSETS = ("gbk", "gb2312", "gb18030", "big5", "shift_jis", "shift-jis", "sjis",
+               "euc-kr", "euc-jp")
+MB_LEAD = "%bf"
+PAD_SIZES = (700, 4200)
+URL_DEPTHS = (1, 2)
+KEEP_SEP = "//"
+_B64_RE = re.compile(r"[A-Za-z0-9+/_\-]{4,}={0,2}")
+_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9_\-]+)", re.IGNORECASE)
+_URLISH_RE = re.compile(r"^(?:[a-z][a-z0-9+.\-]*:)?//|^/|^[\w\-]+(?:\.[\w\-]+)+(?:[/:?#]|$)|/",
+                        re.IGNORECASE)
+
+
+def b64_text(value):
+    v = (value or "").strip()
+    if len(v) < 4 or len(v) > 8000 or not _B64_RE.fullmatch(v):
+        return None
+    urlsafe = "-" in v or "_" in v
+    try:
+        raw = (base64.urlsafe_b64decode if urlsafe else base64.b64decode)(
+            v + "=" * (-len(v) % 4))
+        text = raw.decode("utf-8")
+    except Exception:
+        return None
+    if len(text) < 3 or any(not (c.isprintable() or c in "\r\n\t") for c in text):
+        return None
+    return {"k": "b64", "urlsafe": urlsafe, "pad": v.endswith("=") or len(v) % 4 == 0}
+
+
+def charset_of(content_type, body=""):
+    m = _CHARSET_RE.search(content_type or "") or _CHARSET_RE.search((body or "")[:2000])
+    return (m.group(1).lower() if m else "")
+
+
+def urlish(value):
+    v = (value or "").strip()
+    return len(v) >= 3 and not v.isdigit() and bool(_URLISH_RE.search(v))
+
+
+def original(url, name):
+    if name.startswith(";"):
+        for k, v in params.matrix_params(url):
+            if k == name[1:]:
+                return unquote(v)
+        return ""
+    try:
+        for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+            if k == name:
+                return v
+    except Exception:
+        pass
+    return ""
+
+
+def value_specs(value):
+    out = []
+    dec = domtaint.decode_structured(value)
+    if dec:
+        enc, obj = dec
+        for path in domtaint.leaf_paths(obj):
+            out.append({"k": "struct", "enc": enc, "obj": obj, "path": list(path)})
+        return out
+    b = b64_text(value)
+    if b:
+        out.append(b)
+    return out
+
+
+def keep_specs(value):
+    if not urlish(value):
+        return []
+    return [{"k": "keep", "post": KEEP_SEP + value}, {"k": "keep", "pre": value}]
+
+
+def char_specs(content_type="", body=""):
+    out = [{"k": "url", "n": n} for n in URL_DEPTHS]
+    out.append({"k": "wide"})
+    if charset_of(content_type, body) in MB_CHARSETS:
+        out.append({"k": "mb", "lead": MB_LEAD})
+    return out
+
+
+def pad_specs(post=False):
+    return [{"k": "pad", "n": n} for n in (PAD_SIZES if post else PAD_SIZES[:1])]
+
+
+def wrap(spec, payload):
+    if not spec:
+        return payload, False
+    k = spec.get("k")
+    if k == "b64":
+        fn = base64.urlsafe_b64encode if spec.get("urlsafe") else base64.b64encode
+        out = fn(payload.encode("utf-8", "replace")).decode("ascii")
+        return (out if spec.get("pad", True) else out.rstrip("=")), False
+    if k == "struct":
+        obj = domtaint.set_leaves(spec["obj"], {tuple(spec["path"]): payload})
+        return domtaint.encode_structured(spec["enc"], obj), False
+    if k == "url":
+        v = payload
+        for _ in range(int(spec.get("n") or 1)):
+            v = quote(v, safe="")
+        return v, False
+    if k == "wide":
+        return "".join(WIDE.get(c, c) for c in payload), False
+    if k == "pad":
+        return "A" * int(spec.get("n") or PAD_SIZES[0]) + payload, False
+    if k == "keep":
+        return (spec.get("pre") or "") + payload + (spec.get("post") or ""), False
+    if k == "mb":
+        lead = spec.get("lead") or MB_LEAD
+        q = quote(payload, safe="")
+        return q.replace("%22", lead + "%22").replace("%27", lead + "%27"), True
+    return payload, False
+
+
+def target(url, name, payload, spec=None, hpp=None):
+    value, raw = wrap(spec, payload)
+    if hpp:
+        return params.set_param_pollute(url, name, value, hpp)
+    if raw:
+        return params.set_param_raw(url, name, value)
+    return params.set_param(url, name, value)
+
+
+def label(spec):
+    k = (spec or {}).get("k")
+    if k == "b64":
+        return "deger base64 olarak gonderilir; sunucu cozup yaziyor"
+    if k == "struct":
+        return ("deger yapili (%s); enjeksiyon su alanda: %s"
+                % (spec.get("enc"), ".".join(str(x) for x in spec.get("path") or [])))
+    if k == "url":
+        return ("yuk %d kat fazla URL kodlamasiyla gonderilir; suzgecten sonra yeniden "
+                "cozuluyor" % int(spec.get("n") or 1))
+    if k == "wide":
+        return ("ayraclar tam genislikli Unicode karsiliklariyla gonderilir; sunucu "
+                "normallestirince ASCII oluyor")
+    if k == "pad":
+        return ("yukun onune %d karakter dolgu konur; denetim yalniz ilk kismi okuyor"
+                % int(spec.get("n") or 0))
+    if k == "keep":
+        return "deger dogrulamadan gecsin diye ozgun deger korunur, yuk %s eklenir" % (
+            "onune" if spec.get("post") else "arkasina")
+    if k == "mb":
+        return ("tirnaktan once %s bayti gonderilir; cok baytli karakter kumesi kacis "
+                "icin eklenen ters boluyu yutuyor" % (spec.get("lead") or MB_LEAD))
+    return ""

@@ -20,6 +20,9 @@ ADAPT_STREAK = 3
 ADAPT_CALM_SEC = 120.0
 ADAPT_MAX_SCALE = 8
 ADAPT_BASE = 0.5
+DEFAULT_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+DEFAULT_LANG = "en-US,en;q=0.9"
+ADAPT_PATHS = 2
 
 
 def stealth_profile(level):
@@ -37,6 +40,14 @@ RATE_WAITS = (1.0, 2.0, 5.0, 15.0)
 RATE_MAX_WAIT = 60.0
 RATE_GIVEUPS = 2
 RATE_CALM = 5
+
+
+def _host_path(url):
+    try:
+        sp = urlsplit(url)
+        return sp.hostname or "", sp.path or "/"
+    except Exception:
+        return "", "/"
 
 
 def _rate_hint(resp):
@@ -90,7 +101,12 @@ class Client:
         self._global_last = 0.0
         self._scale = {}
         self._streak = {}
+        self._streak_paths = {}
         self._last_block = {}
+        self._pscale = {}
+        self._pstreak = {}
+        self._plast_block = {}
+        self._path_last = {}
         self.rate_waits = tuple(rate_waits or ())
         self._cool = {}
         self._rate_giveup = {}
@@ -99,6 +115,8 @@ class Client:
         self._rlock = threading.Lock()
         self.session = requests.Session()
         self.session.headers["User-Agent"] = user_agent or DEFAULT_UA
+        self.session.headers["Accept"] = DEFAULT_ACCEPT
+        self.session.headers["Accept-Language"] = DEFAULT_LANG
         self.session.verify = verify
         if proxy:
             self.session.proxies.update({"http": proxy, "https": proxy})
@@ -163,23 +181,31 @@ class Client:
             return self.min_interval
         return max(self.min_interval, ADAPT_BASE) * scale
 
+    def _path_interval(self, host, path):
+        scale = self._pscale.get((host, path), 1)
+        if scale <= 1:
+            return 0.0
+        return max(self.min_interval, ADAPT_BASE) * scale
+
     def _throttle(self, url):
-        try:
-            host = urlsplit(url).hostname or ""
-        except Exception:
-            host = ""
+        host, path = _host_path(url)
+        pk = (host, path)
         while True:
             with self._rlock:
                 gap = self._host_interval(host)
+                pgap = self._path_interval(host, path)
                 now = time.monotonic()
                 cool = self._cool.get(host, 0.0) - now
-                if gap <= 0 and self.global_interval <= 0 and cool <= 0:
+                if gap <= 0 and pgap <= 0 and self.global_interval <= 0 and cool <= 0:
                     return
                 wait = max(gap - (now - self._host_last.get(host, -1e9)),
+                           pgap - (now - self._path_last.get(pk, -1e9)),
                            self.global_interval - (now - self._global_last), cool)
                 if wait <= 0:
                     self._host_last[host] = now
                     self._global_last = now
+                    if pgap > 0:
+                        self._path_last[pk] = now
                     return
             time.sleep(wait)
 
@@ -224,43 +250,65 @@ class Client:
     def _adapt(self, url, status, resp=None):
         if not self.adapt:
             return
-        try:
-            host = urlsplit(url).hostname or ""
-        except Exception:
+        host, path = _host_path(url)
+        if not host:
             return
+        pk = (host, path)
         blocked = not isinstance(status, int) or status in BLOCK_STATUS
         if not blocked and resp is not None:
             try:
                 blocked = waf.blocked(resp)
             except Exception:
                 blocked = False
-        change = None
+        changes = []
         now = time.monotonic()
         with self._rlock:
             scale = self._scale.get(host, 1)
+            pscale = self._pscale.get(pk, 1)
             if blocked:
-                self._last_block[host] = now
-                streak = self._streak.get(host, 0) + 1
-                if streak >= ADAPT_STREAK:
-                    streak = 0
+                self._plast_block[pk] = now
+                pstreak = self._pstreak.get(pk, 0) + 1
+                if pstreak >= ADAPT_STREAK:
+                    pstreak = 0
+                    if pscale < ADAPT_MAX_SCALE:
+                        self._pscale[pk] = pscale * 2
+                        changes.append(("yavaslama", path))
+                self._pstreak[pk] = pstreak
+                seen = self._streak_paths.setdefault(host, set())
+                seen.add(path)
+                if len(seen) >= ADAPT_PATHS:
+                    self._last_block[host] = now
+                if len(seen) >= ADAPT_STREAK:
+                    seen.clear()
                     if scale < ADAPT_MAX_SCALE:
                         self._scale[host] = scale * 2
-                        change = "yavaslama"
-                self._streak[host] = streak
+                        changes.append(("yavaslama", None))
+                self._streak[host] = len(seen)
             else:
                 self._streak[host] = 0
+                if host in self._streak_paths:
+                    self._streak_paths[host].clear()
+                self._pstreak[pk] = 0
+                if pscale > 1 and now - self._plast_block.get(pk, 0.0) >= ADAPT_CALM_SEC:
+                    self._pscale[pk] = pscale // 2
+                    self._plast_block[pk] = now
+                    changes.append(("hizlanma", path))
                 if scale > 1 and now - self._last_block.get(host, 0.0) >= ADAPT_CALM_SEC:
                     self._scale[host] = scale // 2
                     self._last_block[host] = now
-                    change = "hizlanma"
-            if change:
-                gap = self._host_interval(host)
-        if change:
+                    changes.append(("hizlanma", None))
+            gaps = [(c, pth, self._host_interval(host) if pth is None
+                     else self._path_interval(host, pth)) for c, pth in changes]
+        for change, pth, gap in gaps:
             rps = round(1.0 / gap, 3) if gap > 0 else 0
-            runlog.get().event(change, host=host, rps=rps, durum=status)
+            if pth is None:
+                runlog.get().event(change, host=host, rps=rps, durum=status)
+            else:
+                runlog.get().event(change, host=host, yol=pth, rps=rps, durum=status)
             if self.verbose:
                 try:
-                    sys.stderr.write("[%s] %s -> saniyede %s istek\n" % (change, host, rps))
+                    sys.stderr.write("[%s] %s%s -> saniyede %s istek\n"
+                                     % (change, host, pth or "", rps))
                 except Exception:
                     pass
 

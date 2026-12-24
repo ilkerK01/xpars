@@ -10,7 +10,7 @@ import time
 import weakref
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-from . import adapt, domtaint, memguard, params, rcache, runlog
+from . import adapt, domtaint, memguard, params, rcache, runlog, transport
 
 _MARK_CALL_RE = re.compile(
     r"(?:(?<=%[0-9A-Fa-f][0-9A-Fa-f])|\b)(alert|confirm|prompt)\s*"
@@ -584,7 +584,7 @@ class Engine:
                   "--xpars-tag=" + self._tag],
         )
         threading.Thread(target=self._watch, daemon=True).start()
-        kw = {"ignore_https_errors": True}
+        kw = {"ignore_https_errors": True, "locale": BROWSER_LOCALE}
         if self.user_agent:
             kw["user_agent"] = self.user_agent
         if self.storage_state is not None:
@@ -932,12 +932,9 @@ class Engine:
         name = f.get("param", "")
 
         if method in ("GET", "CSTI-GET"):
-            hpp = f.get("hpp")
             try:
-                if hpp:
-                    target = params.set_param_pollute(url, name, payload, hpp)
-                else:
-                    target = params.set_param(url, name, payload)
+                target = transport.target(url, name, payload, f.get("transport"),
+                                          f.get("hpp"))
             except Exception:
                 return []
             return self._run(lambda p: p.goto(target, wait_until="domcontentloaded"))
@@ -1898,9 +1895,14 @@ class Engine:
             out.append(lead)
         self._taint_skipped = skipped
         trace["atlanan"] = skipped
-        doc_text = (getattr(self, "_obs_scripts", None) or {}).get("\x00belge") or ""
-        if framework or "{{" in doc_text or "\\{\\{" in doc_text:
-            c = self.csti_page(page_url, names)
+        scripts = getattr(self, "_obs_scripts", None) or {}
+        doc_text = scripts.get("\x00belge") or ""
+        blob = doc_text + "\n" + "\n".join(str(v)[:200000] for k, v in scripts.items()
+                                           if k != "\x00belge")
+        wraps = [w for w in CSTI_WRAPS
+                 if w[0] in blob or "".join("\\" + ch for ch in w[0]) in blob]
+        if framework or wraps:
+            c = self.csti_page(page_url, names, wraps)
             if c is not None:
                 out.append(c)
         return out
@@ -1939,11 +1941,18 @@ class Engine:
                 return s, syms
         return None, syms
 
-    def csti_page(self, page_url, names=None):
+    def csti_page(self, page_url, names=None, wraps=None):
         wrap = ("{{", "}}")
         src, syms = self._csti_probe(page_url, names, wrap)
         if src is None and syms and tuple(syms) != wrap:
             wrap = tuple(syms)
+            src, _ = self._csti_probe(page_url, names, wrap)
+        for w in (wraps or ()):
+            if src is not None:
+                break
+            if tuple(w) == ("{{", "}}"):
+                continue
+            wrap = tuple(w)
             src, _ = self._csti_probe(page_url, names, wrap)
         if src is None:
             wrap = None
@@ -2134,6 +2143,9 @@ def _src_label(src):
             "m": "postMessage:" + str(name).split("|")[0]}.get(kind, str(src))
 
 
+CSTI_WRAPS = (("{{", "}}"), ("[[", "]]"), ("${", "}"), ("#{", "}"), ("<%=", "%>"),
+              ("{%", "%}"), ("[%", "%]"), ("{", "}"))
+BROWSER_LOCALE = "en-US"
 VERIFY_METHODS = ("GET", "CSTI-GET", "PATH", "POST", "POST-JSON", "GRAPHQL",
                   "HEADER", "COOKIE", "STORED")
 

@@ -51,16 +51,47 @@ def rec(monkeypatch):
     return r
 
 
-def test_three_blocks_halve_host_rate(srv, rec):
+def test_three_blocks_on_one_path_slow_that_path_only(srv, rec):
     _H.codes = {"/b": 403}
     c = http.Client(rps=20, retries=0)
     for _ in range(3):
         c.get(srv + "/b")
     host = "127.0.0.1"
+    assert c._pscale[(host, "/b")] == 2
+    assert c._path_interval(host, "/b") == pytest.approx(1.0)
+    assert c._path_interval(host, "/ok") == 0.0
+    assert c._scale.get(host, 1) == 1
+    assert c._host_interval(host) == pytest.approx(0.05)
+    assert rec.events and rec.events[0][0] == "yavaslama"
+    assert rec.events[0][1]["yol"] == "/b"
+    assert rec.events[0][1]["rps"] == pytest.approx(1.0)
+
+
+def test_blocks_across_three_paths_slow_the_host(srv, rec):
+    _H.codes = {"/b": 403, "/c": 403, "/d": 406}
+    c = http.Client(rps=20, retries=0)
+    for pth in ("/b", "/c", "/d"):
+        c.get(srv + pth)
+    host = "127.0.0.1"
     assert c._scale[host] == 2
     assert c._host_interval(host) == pytest.approx(1.0)
-    assert rec.events and rec.events[0][0] == "yavaslama"
+    assert [(k, kw.get("yol")) for k, kw in rec.events] == [("yavaslama", None)]
     assert rec.events[0][1]["rps"] == pytest.approx(1.0)
+
+
+def test_one_blocking_path_does_not_starve_the_rest(srv, rec):
+    _H.codes = {"/b": 403}
+    c = http.Client(rps=0, retries=0)
+    c._throttle = lambda url: None
+    for _ in range(6):
+        c.get(srv + "/b")
+    del c._throttle
+    assert c._pscale[("127.0.0.1", "/b")] == 4
+    t0 = time.monotonic()
+    for _ in range(20):
+        c.get(srv + "/ok")
+    assert time.monotonic() - t0 < 1.0
+    assert c._scale.get("127.0.0.1", 1) == 1
 
 
 def test_scale_caps_at_eight(srv, rec):
@@ -69,24 +100,38 @@ def test_scale_caps_at_eight(srv, rec):
     c._throttle = lambda url: None
     for _ in range(30):
         c.get(srv + "/b")
+    assert c._pscale[("127.0.0.1", "/b")] == http.ADAPT_MAX_SCALE
+    assert c._path_interval("127.0.0.1", "/b") == pytest.approx(http.ADAPT_BASE * 8)
+    _H.codes = dict(("/p%d" % i, 429) for i in range(40))
+    for i in range(40):
+        c.get(srv + "/p%d" % i)
     assert c._scale["127.0.0.1"] == http.ADAPT_MAX_SCALE
     assert c._host_interval("127.0.0.1") == pytest.approx(http.ADAPT_BASE * 8)
 
 
 def test_calm_responses_recover_after_quiet_time(srv, rec, monkeypatch):
-    _H.codes = {"/b": 503, "/ok": 200}
+    _H.codes = {"/b": 503, "/c": 503, "/d": 503, "/ok": 200}
     c = http.Client(rps=0, retries=0)
     c._throttle = lambda url: None
-    for _ in range(6):
+    for _ in range(2):
+        for pth in ("/b", "/c", "/d"):
+            c.get(srv + pth)
+    for _ in range(4):
         c.get(srv + "/b")
     assert c._scale["127.0.0.1"] == 4
+    assert c._pscale[("127.0.0.1", "/b")] == 4
     for _ in range(30):
         c.get(srv + "/ok")
     assert c._scale["127.0.0.1"] == 4
     monkeypatch.setattr(http, "ADAPT_CALM_SEC", 0.0)
     c.get(srv + "/ok")
     assert c._scale["127.0.0.1"] == 2
-    assert [k for k, _ in rec.events][-1] == "hizlanma"
+    assert c._pscale[("127.0.0.1", "/b")] == 4
+    assert rec.events[-1][0] == "hizlanma" and "yol" not in rec.events[-1][1]
+    _H.codes = {"/b": 200}
+    c.get(srv + "/b")
+    assert c._pscale[("127.0.0.1", "/b")] == 2
+    assert ("hizlanma", "/b") in [(k, kw.get("yol")) for k, kw in rec.events]
 
 
 def test_block_page_with_200_counts(srv, rec):
@@ -110,22 +155,25 @@ def test_block_page_with_200_counts(srv, rec):
         base = "http://127.0.0.1:%d" % s.server_address[1]
         c.get(base + "/a")
         c.get(base + "/x")
-        c.get(base + "/a")
+        c.get(base + "/b")
         assert c._scale["127.0.0.1"] == 2
+        for _ in range(3):
+            c.get(base + "/x")
+        assert c._pscale[("127.0.0.1", "/x")] == 2
     finally:
         s.shutdown()
 
 
 def test_streak_resets_on_normal_response(srv, rec):
-    _H.codes = {"/b": 403, "/n": 404}
+    _H.codes = {"/b": 403, "/c": 403, "/n": 404}
     c = http.Client(rps=0, retries=0)
     c._throttle = lambda url: None
     for _ in range(10):
         c.get(srv + "/b")
-        c.get(srv + "/b")
+        c.get(srv + "/c")
         c.get(srv + "/n")
     assert c._scale.get("127.0.0.1", 1) == 1
-    assert rec.events == []
+    assert all(kw.get("yol") for _, kw in rec.events)
 
 
 def test_connection_errors_count_as_blocks(rec):
@@ -134,6 +182,12 @@ def test_connection_errors_count_as_blocks(rec):
     for _ in range(3):
         with pytest.raises(Exception):
             c.get("http://127.0.0.1:9/x")
+    assert c._pscale[("127.0.0.1", "/x")] == 2
+    for pth in ("/y", "/z"):
+        with pytest.raises(Exception):
+            c.get("http://127.0.0.1:9" + pth)
+    with pytest.raises(Exception):
+        c.get("http://127.0.0.1:9/w")
     assert c._scale["127.0.0.1"] == 2
 
 
@@ -142,7 +196,7 @@ def test_no_adapt_keeps_rate(srv, rec):
     c = http.Client(rps=0, retries=0, adapt=False)
     for _ in range(9):
         c.get(srv + "/b")
-    assert c._scale == {}
+    assert c._scale == {} and c._pscale == {}
     assert rec.events == []
 
 

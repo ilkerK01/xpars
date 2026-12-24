@@ -455,6 +455,13 @@ record.
 - The tool injects dialog-based proof-of-concept payloads only; it does not carry
   out-of-tool exfiltration or external-script vectors. The `xpars-origin.invalid`
   addresses used for script-address sinks are answered inside the local browser.
+- Blocked answers (403, 406, 429, 503, a recognised block page, a dropped connection or a
+  timeout) slow the scan down where they happen. Three in a row on one path double the
+  pause between requests to that path (0.5 s base, up to eight times) while the rest of
+  the host keeps its speed, so one endpoint that drops every payload cannot stall the
+  whole host. When an unbroken run of blocks spans three different paths, the whole host
+  is slowed the same way. Each level steps back after 120 s without a block. `--no-adapt`
+  turns this off.
 - A `429` is treated as a rate limit, not as a filter: the request is retried after the
   server's `Retry-After` (capped at 60 s; without the header after 1, 2, 5 and 15 s) and
   every thread talking to that host waits with it. A host that still answers `429` after

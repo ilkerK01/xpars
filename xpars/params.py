@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 COMMON_PARAMS = [
@@ -11,9 +12,37 @@ COMMON_PARAMS = [
 ]
 
 
+_MATRIX_RE = re.compile(r";([^;=/]+)=([^;/]*)")
+
+
+def matrix_params(url):
+    try:
+        return [(m.group(1), m.group(2)) for m in _MATRIX_RE.finditer(urlsplit(url).path)]
+    except Exception:
+        return []
+
+
+def _set_matrix(url, name, encoded):
+    parts = urlsplit(url)
+    done = []
+
+    def rep(m):
+        if m.group(1) == name and not done:
+            done.append(1)
+            return ";%s=%s" % (m.group(1), encoded)
+        return m.group(0)
+
+    return urlunsplit((parts.scheme, parts.netloc, _MATRIX_RE.sub(rep, parts.path),
+                       parts.query, parts.fragment))
+
+
 def injectable(url):
     parts = urlsplit(url)
-    return [k for k, _ in parse_qsl(parts.query, keep_blank_values=True)]
+    names = [k for k, _ in parse_qsl(parts.query, keep_blank_values=True)]
+    for k, _ in matrix_params(url):
+        if ";" + k not in names:
+            names.append(";" + k)
+    return names
 
 
 NAME_SLOT = "(parametre adi)"
@@ -22,6 +51,8 @@ NAME_SLOT = "(parametre adi)"
 def set_param(url, name, value):
     if name == NAME_SLOT:
         return add_param(url, value, "1")
+    if name.startswith(";"):
+        return _set_matrix(url, name[1:], quote(value, safe=""))
     parts = urlsplit(url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     new_pairs = [(k, value if k == name else v) for k, v in pairs]
@@ -30,6 +61,8 @@ def set_param(url, name, value):
 
 
 def set_param_raw(url, name, raw):
+    if name.startswith(";"):
+        return _set_matrix(url, name[1:], raw)
     parts = urlsplit(url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
     out = []

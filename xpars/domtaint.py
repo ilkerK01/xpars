@@ -64,6 +64,28 @@ def mine_param_values(text):
     return names[:40], fixed
 
 
+COMMENT_RE = re.compile(r"<!--(.{0,600}?)-->", re.DOTALL)
+HINT_RE = re.compile(r"(?<![\w.\-/\"'])([A-Za-z_][A-Za-z0-9_\-]{1,39})=([A-Za-z0-9_\-]{1,20})(?![\w\"'])")
+HINT_DENY = ("class", "id", "href", "src", "style", "type", "name", "value", "rel", "content",
+             "charset", "lang", "width", "height", "alt", "title", "role", "method", "action",
+             "target", "for", "placeholder", "version", "encoding", "xmlns", "if", "endif")
+HINT_MAX = 3
+
+
+def mine_comment_hints(text):
+    out = {}
+    for m in COMMENT_RE.finditer(text or ""):
+        for h in HINT_RE.finditer(m.group(1)):
+            k = h.group(1)
+            if k.lower() in HINT_DENY or k.lower().startswith(("data-", "aria-")):
+                continue
+            if k not in out:
+                out[k] = h.group(2)
+            if len(out) >= HINT_MAX:
+                return out
+    return out
+
+
 def mine_param_names(text, limit=60):
     out = []
     seen = set()
@@ -401,6 +423,10 @@ def decode_structured(value):
     v = (value or "").strip()
     if len(v) < 2 or len(v) > 8000:
         return None
+    if v[:3].lower() in ("%7b", "%5b"):
+        inner = unquote(v)
+        dec = decode_structured(inner) if inner != v else None
+        return ("u:" + dec[0], dec[1]) if dec else None
     if v[:1] in "{[":
         try:
             obj = json.loads(v)
@@ -459,6 +485,8 @@ def set_leaves(obj, values):
 
 
 def encode_structured(enc, obj):
+    if enc.startswith("u:"):
+        return quote(encode_structured(enc[2:], obj), safe="")
     text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
     if enc == "json":
         return text
