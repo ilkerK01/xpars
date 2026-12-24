@@ -537,7 +537,8 @@ record.
 - **Multi-step forms.** When a submitted value is only carried forward (hidden field,
   encoded), the next form in the response is submitted with it, up to 3 steps. The
   finding records `form_chain` and the browser replays the same steps.
-- **Values that must keep a format.** When the server rejects the probe (400/422) but
+- **Values that must keep a format.** When the server rejects the probe (400, 404, 409,
+  412, 415, 422 or 500) but
   accepts the original value, the payload is placed around the original value
   (`value@payload`, new line, prefix, suffix).
 - **Characters deleted after the check.** If one character is removed from the value
