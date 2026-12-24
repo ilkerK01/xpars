@@ -2701,9 +2701,16 @@ def _pick_pages(pages, per_host):
         out.append(rec)
     if not later:
         return out
+    bonus = max(1, per_host // 2)
+    routed = {}
+    for h, rec in later:
+        frag = urlsplit(rec["url"]).fragment
+        if "=" not in frag or routed.get(h, 0) >= bonus:
+            continue
+        routed[h] = routed.get(h, 0) + 1
+        out.append(rec)
     sigs = {pg.get("sig") for pg in out if pg.get("sig")}
     extra = {}
-    bonus = max(1, per_host // 2)
     fresh = per_host * NEW_CODE_PAGES
     for want_lead in (True, False):
         for h, rec in later:

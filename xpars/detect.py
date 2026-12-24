@@ -884,7 +884,10 @@ def payload_lands(body, payload, context=None):
             if _enclosing_special(low_body, mm.start()) is not None:
                 continue
             te = body.find(">", mm.end())
-            if not _CALL_HINT_RE.search(body[mm.start():te if te >= 0 else mm.end() + 200]):
+            seg = body[mm.start():te if te >= 0 else mm.end() + 200]
+            if not _CALL_HINT_RE.search(seg):
+                continue
+            if any(ch in p and ch not in seg for ch in "()`"):
                 continue
             hp = mm.group(0).lower().find(handler_txt)
             st = _attr_state(mm.group(0)[:hp]) if hp > 0 else ("", None, None, False)
@@ -896,6 +899,10 @@ def payload_lands(body, payload, context=None):
                         re.IGNORECASE)
         low_body = _ascii_lower(body)
         for mm in rx.finditer(body):
+            te = body.find(">", mm.end())
+            seg = body[mm.start():te if te >= 0 else mm.end() + 200]
+            if any(ch in p and ch not in seg for ch in "()`"):
+                continue
             if _enclosing_special(low_body, mm.start()) is None:
                 return True
     if scheme and not tag_name and context in ("uri", None):

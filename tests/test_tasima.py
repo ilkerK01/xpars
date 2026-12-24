@@ -402,6 +402,8 @@ class H(BaseHTTPRequestHandler):
                              "decodeURIComponent(location.hash.slice(1)); if (v.indexOf('<') "
                              ">= 0) { document.getElementById('g').%s = v; }</script>"
                              % ("textContent" if "guvenli" in path else "innerHTML")))
+        elif path == "/ceviri":
+            self._send(_page("<p>Metin: %s</p>" % re.sub(r"[()`]", "", qs.get("metin", [""])[0])))
         elif path in ("/sonara", "/sonaraguvenli"):
             self._send(_page("<p>Arama alindi</p>"), headers={
                 "Set-Cookie": "son%s=%s; Path=/; HttpOnly" % (
@@ -963,6 +965,27 @@ def _urls(tmp_path, urls):
     p = tmp_path / "u.txt"
     p.write_text("\n".join(urls), encoding="utf-8")
     return str(p)
+
+
+def test_payload_whose_call_characters_were_deleted_is_not_listed_as_working(srv):
+    assert not detect.payload_lands("<p><svg onload=setTimeoutalert\\x281\\x29></p>",
+                                    "<svg onload=setTimeout`alert\\x281\\x29`>", "html")
+    assert detect.payload_lands("<p><svg onload=alert(1)></p>", "<svg onload=alert(1)>", "html")
+    fs = scanner.scan_url(http.Client(timeout=5, rps=0, adapt=False),
+                          srv + "/ceviri?metin=merhaba", payloads.DEFAULT)[0]
+    assert fs and fs[0]["working_payloads"], fs
+    bad = [w for w in fs[0]["working_payloads"] if "`" in w or "(" in w]
+    assert not bad, bad
+    assert any("throw" in w for w in fs[0]["working_payloads"]), fs[0]["working_payloads"]
+
+
+def test_page_cap_keeps_addresses_that_carry_parameters_in_the_fragment():
+    pages = [{"url": "http://h.example/p%d" % i, "params": []} for i in range(12)]
+    pages.append({"url": "http://h.example/mobil#!/kitap?ad=Huzur", "params": []})
+    pages.append({"url": "http://h.example/son", "params": []})
+    got = [p["url"] for p in confirm._pick_pages(pages, 4)]
+    assert got[:4] == [p["url"] for p in pages[:4]]
+    assert "http://h.example/mobil#!/kitap?ad=Huzur" in got and "http://h.example/son" not in got
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

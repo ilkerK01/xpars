@@ -738,7 +738,13 @@ def _main(argv=None):
             lite = set()
             seen_paths = set()
             per_host_n = {}
-            for u in list(targets) + list(permitted):
+            pool = list(targets) + list(permitted)
+            keyed = {(refine.host(u), refine.safe_split(u).path)
+                     for u in pool if paramlib.injectable(u)}
+            bare = [u for u in pool
+                    if (refine.host(u), refine.safe_split(u).path) not in keyed]
+            bare_set = set(bare)
+            for u in bare + [u for u in pool if u not in bare_set]:
                 if not sc.permitted(u):
                     continue
                 pkey = (refine.host(u), refine.safe_split(u).path)
