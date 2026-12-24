@@ -22,6 +22,79 @@ CRAWLABLE_EXT = {"", "html", "htm", "php", "asp", "aspx", "jsp", "do", "action",
 META_REFRESH_RE = re.compile(r"url\s*=\s*['\"]?([^'\";]+)", re.I)
 
 
+FILL_SAMPLES = ("5551234567", "12345", "okur", "Okur12345", "okur@ornek.example",
+                "2026-01-15", "34000", "A1")
+OPTION_MAX = 6
+VARIANT_MAX = 8
+FORM_CHAIN_MAX = 3
+
+
+def guess_value(d):
+    itype = (d.get("type") or "").lower()
+    name = (d.get("name") or "").lower()
+    ph = (d.get("placeholder") or "").strip()
+    pat = d.get("pattern")
+    if pat:
+        for cand in (ph,) + FILL_SAMPLES:
+            try:
+                if cand and re.fullmatch(pat, cand):
+                    return cand
+            except re.error:
+                break
+        m = re.fullmatch(r"(?:\[0-9\]|\\d)\{(\d+)(?:,\d*)?\}", pat)
+        if m:
+            return ("5551234567" * 4)[:max(1, min(int(m.group(1)), 40))]
+    if itype == "email" or re.search(r"e-?mail|eposta|e_posta", name):
+        return "okur@ornek.example"
+    if itype == "tel" or re.search(r"telefon|phone|gsm|\bcep|mobile|\btel", name):
+        return ph if re.fullmatch(r"[0-9+ ()-]{7,20}", ph) else "5551234567"
+    if itype in ("number", "range"):
+        return d.get("min") or "1"
+    if itype == "url":
+        return "https://ornek.example/"
+    if itype == "date":
+        return d.get("min") or "2026-01-15"
+    if itype == "time":
+        return "10:30"
+    if itype == "datetime-local":
+        return "2026-01-15T10:30"
+    if itype == "month":
+        return "2026-01"
+    if itype == "week":
+        return "2026-W03"
+    if itype == "color":
+        return "#336699"
+    return ""
+
+
+def form_variants(form):
+    out = []
+    for name, opts in (form.get("options") or {}).items():
+        cur = (form.get("values") or {}).get(name)
+        for ov in opts[:OPTION_MAX]:
+            if ov and ov != cur and len(out) < VARIANT_MAX:
+                out.append({name: ov})
+    return out
+
+
+def next_form(text, base, skip=None):
+    parser = _Parser()
+    try:
+        parser.feed(text or "")
+    except Exception:
+        pass
+    for form in parser.forms:
+        if not form["fields"]:
+            continue
+        target = refine.safe_join(base, form["action"] or base)
+        target = target.split("#")[0] if target else None
+        if not target or (target, tuple(sorted(form["fields"]))) == skip:
+            continue
+        return {"action": target, "method": form["method"], "fields": form["fields"],
+                "values": {f: (form["values"].get(f) or "1") for f in form["fields"]}}
+    return None
+
+
 def fresh_values(client, page, action, fields):
     try:
         resp = client.get(page)
@@ -49,7 +122,10 @@ def fresh_values(client, page, action, fields):
             best = form
     if best is None:
         return None
-    return {k: v for k, v in (best.get("values") or {}).items() if v}
+    out = {k: v for k, v in (best.get("values") or {}).items() if v}
+    if best.get("options"):
+        out["\x00options"] = best["options"]
+    return out
 
 
 class _Parser(HTMLParser):
@@ -60,6 +136,9 @@ class _Parser(HTMLParser):
         self.forms = []
         self.inline = []
         self._form = None
+        self._select = None
+        self._opt_wait = False
+        self._opt_text = None
         self._in_script = False
 
     def handle_starttag(self, tag, attrs):
@@ -80,41 +159,69 @@ class _Parser(HTMLParser):
         if tag == "form":
             self._form = {"action": htmllib.unescape(d.get("action", "")),
                           "method": (d.get("method") or "get").lower(),
-                          "fields": [], "values": {}, "files": [],
+                          "fields": [], "values": {}, "files": [], "options": {},
                           "multipart": "multipart" in (d.get("enctype") or "").lower()}
         if tag in ("input", "textarea", "select", "button") and self._form is not None \
                 and d.get("name"):
             itype = (d.get("type") or "").lower()
             if tag == "button" and itype not in ("", "submit"):
                 return
+            if itype == "radio" and d.get("value"):
+                opts = self._form["options"].setdefault(d["name"], [])
+                if d["value"] not in opts:
+                    opts.append(d["value"])
             if itype in ("checkbox", "radio") and d.get("name") in self._form["values"]:
                 return
+            if tag == "select":
+                self._select = d["name"]
+                self._form["options"].setdefault(d["name"], [])
             if itype == "file":
                 if d["name"] not in self._form["files"]:
                     self._form["files"].append(d["name"])
                 return
             if d["name"] not in self._form["fields"]:
                 self._form["fields"].append(d["name"])
-            self._form["values"][d["name"]] = d.get("value", "")
+            self._form["values"][d["name"]] = d.get("value") or guess_value(d)
+        if tag == "option" and self._form is not None and self._select:
+            if d.get("value") is None:
+                self._opt_text = "selected" in d or None
+                self._opt_wait = True
+            else:
+                self._add_option(d.get("value"), "selected" in d)
+
+    def _add_option(self, ov, selected):
+        if not ov:
+            return
+        opts = self._form["options"][self._select]
+        if ov not in opts:
+            opts.append(ov)
+        if selected or not self._form["values"].get(self._select):
+            self._form["values"][self._select] = ov
 
     def handle_endtag(self, tag):
         if tag == "script":
             self._in_script = False
+        if tag == "select":
+            self._select = None
         if tag == "form" and self._form is not None:
             self.forms.append(self._form)
             self._form = None
 
     def handle_data(self, data):
+        if self._opt_wait and self._form is not None and self._select and data.strip():
+            self._opt_wait = False
+            self._add_option(" ".join(data.split()), bool(self._opt_text))
         if self._in_script and data.strip():
             self.inline.append(data)
 
 
-def _form_url(page_url, form):
+def _form_url(page_url, form, fixed=None):
     action = refine.safe_join(page_url, form["action"] or page_url)
     if not action:
         return None
     parts = refine.safe_split(action)
-    vals = form.get("values") or {}
+    vals = dict(form.get("values") or {})
+    vals.update(fixed or {})
     query = urlencode([(f, vals.get(f) or "1") for f in form["fields"]])
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
@@ -228,6 +335,8 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
                     turl = _form_url(url, form)
                     if turl and _in_scope(turl, seed_hosts, seed_rdns, mode, scope):
                         endpoints.add(turl)
+                        for fixed in form_variants(form):
+                            endpoints.add(_form_url(url, form, fixed))
                 elif form["method"] == "post" and forms_out is not None:
                     action = refine.safe_join(url, form["action"] or url)
                     action = action.split("#")[0] if action else None
@@ -235,6 +344,7 @@ def _crawl_host(client, seeds, scope, seed_hosts, seed_rdns, depth, max_pages,
                         forms_out.append({"action": action, "fields": form["fields"],
                                           "page": url,
                                           "values": form.get("values", {}),
+                                          "options": form.get("options") or {},
                                           "files": form.get("files") or [],
                                           "multipart": bool(form.get("multipart"))})
             for frag in parser.inline:

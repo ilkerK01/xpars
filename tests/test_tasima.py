@@ -132,7 +132,25 @@ class H(BaseHTTPRequestHandler):
         m = re.search(r'name="belge"; filename="([^"\r\n]*)"', raw)
         name = unquote(m.group(1)) if m else ""
         form = parse_qs(raw, keep_blank_values=True)
-        if path == "/jeton":
+        if path == "/sikayet":
+            ok = re.fullmatch(r"[0-9]{10}", form.get("telefon", [""])[0]) \
+                and form.get("onay", [""])[0] == "evet"
+            if ok:
+                self._send(_page("<p>Kayit: %s</p>" % form.get("aciklama", [""])[0]))
+            else:
+                self._send("Eksik alan", 400)
+        elif path == "/basvuru2":
+            self._send(_page('<form method="post" action="/basvuru3">'
+                             '<input type="hidden" name="ad" value="%s">'
+                             '<select name="sube"><option>Merkez</option>'
+                             '<option>Sahil</option></select><button>Ileri</button></form>'
+                             % _h.escape(form.get("ad", [""])[0], True)))
+        elif path == "/basvuru3":
+            if form.get("sube", [""])[0] in ("Merkez", "Sahil"):
+                self._send(_page("<p>Ozet: %s</p>" % form.get("ad", [""])[0]))
+            else:
+                self._send(_page(BASVURU))
+        elif path == "/jeton":
             m2 = re.match(r"^t(\d+)$", form.get("jeton", [""])[0])
             if not m2 or not TOKENS.get("alt", 0) <= int(m2.group(1)) <= TOKENS.get("son", 0):
                 self._send("Gecersiz istek", 403)
@@ -303,6 +321,23 @@ class H(BaseHTTPRequestHandler):
         elif path in ("/onizleme", "/onizlemeacik"):
             box = ' sandbox="allow-scripts"' if path == "/onizleme" else ""
             self._send(_page('<iframe%s srcdoc="%s"></iframe>' % (box, _h.escape(v, True))))
+        elif path == "/vitrin2":
+            self._send(_page('<a href="/randevu">r</a><a href="/sikayet">s</a>'
+                             '<a href="/basvuru">b</a>'))
+        elif path == "/randevu":
+            if qs.get("tur", [""])[0] == "diger":
+                self._send(_page("<p>Not: %s</p>" % qs.get("aciklama", [""])[0]))
+            else:
+                self._send(_page('<form><select name="tur"><option value="kitap">Kitap'
+                                 '</option><option value="diger">Diger</option></select>'
+                                 '<input name="aciklama"><button>Ileri</button></form>'))
+        elif path == "/sikayet":
+            self._send(_page('<form method="post"><input type="tel" name="telefon" '
+                             'pattern="[0-9]{10}" placeholder="5551234567" required>'
+                             '<textarea name="aciklama"></textarea><input type="checkbox" '
+                             'name="onay" value="evet" required><button>Yolla</button></form>'))
+        elif path == "/basvuru":
+            self._send(_page(BASVURU))
         elif path == "/vitrin":
             self._send(_page('<a href="/ipucu?q=x">ipucu</a><a href="/jeton">form</a>'))
         elif path == "/jeton":
@@ -334,6 +369,8 @@ def srv():
 
 
 DROPS = {}
+BASVURU = ('<form method="post" action="/basvuru2"><input name="ad" required>'
+           '<button>Ileri</button></form>')
 PAGES = {}
 TOKENS = {}
 
@@ -576,6 +613,30 @@ def test_crawl_with_thorough_keeps_targets_added_after_the_crawl(srv, tmp_path):
     assert hint and hint[0]["confidence"] == "confirmed", data["findings"]
     form = [f for f in data["findings"] if f["method"] == "POST" and f["param"] == "konu"]
     assert form and form[0]["confidence"] == "confirmed", data["findings"]
+
+
+def test_forms_are_filled_validly_tried_per_option_and_followed_across_steps(srv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "r.json")
+    rc = cli.main(["-u", srv + "/vitrin2", "--crawl", "2", "--no-confirm", "--rps", "0",
+                   "--no-adapt", "-o", out])
+    assert rc == 0
+    with open(out, encoding="utf-8") as fh:
+        fs = json.load(fh)["findings"]
+    opt = [f for f in fs if f["param"] == "aciklama" and "tur=diger" in f["url"]]
+    assert opt and opt[0]["confidence"] == "confirmed", fs
+    val = [f for f in fs if f["method"] == "POST" and f["url"].endswith("/sikayet")]
+    assert val and val[0]["param"] == "aciklama" and val[0]["form_values"]["onay"] == "evet", fs
+    step = [f for f in fs if f["method"] == "POST" and f["url"].endswith("/basvuru2")]
+    assert step and step[0]["form_chain"] == 1 and step[0]["confidence"] == "confirmed", fs
+
+
+@NEEDS_PW
+def test_multi_step_form_finding_fires_in_the_browser(srv):
+    fs, _ = scanner.scan_form(_client(), srv + "/basvuru2", ["ad"], payloads.DEFAULT)
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and got[0]["form_chain"] == 1, fs
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

@@ -1626,9 +1626,90 @@ def _scan_param_name(client, url, payloads_list, evade, orig_blocked):
     return f
 
 
+def _option_values(client, action, fields, name, values, opts, multipart):
+    from . import crawl as _crawl
+    if not opts:
+        return values
+    mk = payloads.marker()
+
+    def lands(v):
+        body = {f: (mk if f == name else _field_default(f, v)) for f in fields}
+        try:
+            r = client.post(action, body, multipart=multipart)
+        except Exception:
+            return False
+        return r is not None and mk in (getattr(r, "text", "") or "")
+
+    if lands(values):
+        return values
+    tried = 0
+    for oname, ovals in opts.items():
+        if oname == name or oname not in fields:
+            continue
+        for ov in ovals[:_crawl.OPTION_MAX]:
+            if not ov or ov == (values or {}).get(oname):
+                continue
+            if tried >= _crawl.VARIANT_MAX:
+                return values
+            tried += 1
+            alt = dict(values or {})
+            alt[oname] = ov
+            if lands(alt):
+                return alt
+    return values
+
+
+def _follow_forms(client, r, steps, skip):
+    from . import crawl as _crawl
+    for _ in range(steps):
+        if r is None:
+            return None
+        nf = _crawl.next_form(getattr(r, "text", "") or "", getattr(r, "url", None) or skip[0],
+                              skip)
+        if nf is None:
+            return r
+        try:
+            if nf["method"] == "post":
+                r = client.post(nf["action"], nf["values"])
+            else:
+                target = nf["action"].split("?")[0]
+                for k, v in nf["values"].items():
+                    target = params.add_param(target, k, v)
+                r = client.get(target)
+        except Exception:
+            return None
+    return r
+
+
+def _form_depths(client, send, action, fields):
+    from . import crawl as _crawl
+    mk = payloads.marker()
+    r = send(mk)
+    out = []
+    if r is None:
+        return out
+    skip = (action, tuple(sorted(fields)))
+    for depth in range(1, _crawl.FORM_CHAIN_MAX + 1):
+        nxt = _follow_forms(client, r, 1, skip)
+        if nxt is None or nxt is r:
+            break
+        r = nxt
+        if mk in (getattr(r, "text", "") or ""):
+            out.append(depth)
+    return out
+
+
+def _chained(client, send, action, fields, chain):
+    skip = (action, tuple(sorted(fields)))
+
+    def csend(p):
+        return _follow_forms(client, send(p), chain, skip)
+    return csend
+
+
 def scan_form(client, action, fields, payloads_list=None, blind=None, evade=False,
               json_body=False, multipart=False, values=None, recall=False, files=None,
-              page=None):
+              page=None, options=None):
     findings = []
     blind_sent = []
     if page and not json_body:
@@ -1637,6 +1718,10 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
         if fresh:
             values = dict(values or {})
             values.update(fresh)
+    opts = dict(options or {})
+    if values and "\x00options" in values:
+        values = dict(values)
+        opts.update(values.pop("\x00options"))
     method = "POST-JSON" if json_body else "POST"
     for name in ([] if json_body else list(files or [])):
         mk = payloads.marker()
@@ -1662,9 +1747,11 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
             findings.append(f)
     for name in fields:
         mk = payloads.marker()
+        vals = values if json_body else _option_values(client, action, fields, name,
+                                                       values, opts, multipart)
 
-        def send(p, _n=name):
-            payload_body = {f: (p if f == _n else _field_default(f, values))
+        def send(p, _n=name, vals=vals):
+            payload_body = {f: (p if f == _n else _field_default(f, vals))
                             for f in fields}
             try:
                 if json_body:
@@ -1673,6 +1760,8 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
             except Exception:
                 return None
 
+        chain = 0
+        base_send = send
         send = _drop_guard(send)
         pr = _probe_reflection(send, mk, recall)
         f = _build_finding(pr, method, action, name, mk,
@@ -1691,18 +1780,19 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
                 _log_param({"mode": "tag", "status": tm["status"]}, method, action, name,
                            "bulgu", f, working=tm["working"])
         if not recall and not json_body and _weak(f) and not _spent(send):
-            def mk_send(spec, _n=name):
+            def mk_send(spec, _n=name, vals=vals, chain=chain):
                 def tsend(p):
                     body = {x: (transport.field(spec, p) if x == _n
-                                else _field_default(x, values)) for x in fields}
+                                else _field_default(x, vals)) for x in fields}
                     try:
-                        return client.post(action, body, multipart=multipart)
+                        r = client.post(action, body, multipart=multipart)
                     except Exception:
                         return None
+                    return _follow_forms(client, r, chain, (action, tuple(sorted(fields))))
                 return tsend
             tf = _transport_pass(client, action, name, pr, payloads_list, evade, None,
                                  mk_send=mk_send, method=method,
-                                 orig=_field_default(name, values), form=True,
+                                 orig=_field_default(name, vals), form=True,
                                  drops=send.drops)
             if tf is not None and (f is None or not _weak(tf)):
                 f = tf
@@ -1712,11 +1802,27 @@ def scan_form(client, action, fields, payloads_list=None, blind=None, evade=Fals
                 f = _clobber_finding(method, action, name, mk, cl)
                 _log_param({"mode": "clobber", "status": cl["status"]}, method, action,
                            name, "bulgu", f, working=[])
+        if (f is None or _weak(f)) and not recall and not json_body and not _spent(send):
+            for depth in _form_depths(client, base_send, action, fields):
+                csend = _drop_guard(_chained(client, base_send, action, fields, depth))
+                mk2 = payloads.marker()
+                pr2 = _probe_reflection(csend, mk2, recall)
+                f2 = _build_finding(pr2, method, action, name, mk2, payloads_list, csend,
+                                    client, evade, recall)
+                if f2 is not None and (f is None or not _weak(f2)):
+                    f, chain, send, pr, mk = f2, depth, csend, pr2, mk2
+                    if not _weak(f2):
+                        break
         f = _drop_finding(f, pr, method, action, name, mk, send)
         if f is not None:
             f["form_fields"] = list(fields)
-            f["form_values"] = {n: _field_default(n, values) for n in fields}
+            f["form_values"] = {n: _field_default(n, vals) for n in fields}
             f["multipart"] = bool(multipart)
+            if chain:
+                f["form_chain"] = chain
+                f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+                    ("cok adimli form: deger gonderimden sonraki %d. adimda yanita "
+                     "yaziliyor" % chain)
             findings.append(f)
         if blind and send(blind) is not None:
             blind_sent.append({"url": action, "param": name, "method": method})
@@ -2530,7 +2636,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                                     item["fields"], payloads_list, blind, evade,
                                     False, multipart or bool(item.get("multipart")),
                                     item.get("values"), recall,
-                                    item.get("files"), item.get("page"))] = ("POST", item)
+                                    item.get("files"), item.get("page"),
+                                    item.get("options"))] = ("POST", item)
         total = len(futures)
         done = 0
         for fut in cf.as_completed(futures):

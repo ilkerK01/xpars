@@ -349,6 +349,24 @@ _INIT_SCRIPT = r"""
 })();
 """
 
+_FORM_NEXT_JS = r"""
+() => {
+  const f = Array.from(document.forms).find((x) => x.elements.length);
+  if (!f) return false;
+  for (const el of Array.from(f.elements)) {
+    if (!el.name || el.tagName === 'BUTTON') continue;
+    if (el.type === 'checkbox' || el.type === 'radio') { if (el.required) el.checked = true; continue; }
+    if (el.value) continue;
+    el.value = el.type === 'email' ? 'okur@ornek.example'
+      : el.type === 'tel' ? '5551234567'
+      : el.type === 'url' ? 'https://ornek.example/'
+      : el.type === 'date' ? '2026-01-15' : '1';
+  }
+  HTMLFormElement.prototype.submit.call(f);
+  return true;
+}
+"""
+
 _TRIGGER_JS = r"""
 (mk) => {
   try { window.__xdphase = 'interaction'; } catch(e){}
@@ -1046,9 +1064,21 @@ class Engine:
                 if name not in fields:
                     pairs.append([name, sent])
 
+                chain = int(f.get("form_chain") or 0)
+
                 def nav(p):
                     p.goto("about:blank")
-                    p.evaluate(_FORM_POST_MULTI_JS, [url, pairs])
+                    if not chain:
+                        p.evaluate(_FORM_POST_MULTI_JS, [url, pairs])
+                        return
+                    with p.expect_navigation(wait_until="domcontentloaded"):
+                        p.evaluate(_FORM_POST_MULTI_JS, [url, pairs])
+                    for step in range(chain):
+                        if step == chain - 1:
+                            p.evaluate(_FORM_NEXT_JS)
+                        else:
+                            with p.expect_navigation(wait_until="domcontentloaded"):
+                                p.evaluate(_FORM_NEXT_JS)
                 return self._run(nav)
 
             sent = transport.field(f.get("transport"), payload)
