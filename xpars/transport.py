@@ -81,6 +81,35 @@ def keep_specs(value):
     return [{"k": "keep", "post": KEEP_SEP + value}, {"k": "keep", "pre": value}]
 
 
+JS_GADGETS = {}
+JS_GADGET_HOSTS = 400
+JS_GADGET_PER_HOST = 8
+
+
+def note_js_gadget(url, name, char_map):
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return
+    host = parts.netloc.lower()
+    if not host or (host not in JS_GADGETS and len(JS_GADGETS) >= JS_GADGET_HOSTS):
+        return
+    forms = []
+    if (char_map or {}).get('"'):
+        forms.append("%22;CALL//")
+    if (char_map or {}).get("'"):
+        forms.append("%27;CALL//")
+    forms.append("CALL//")
+    lst = JS_GADGETS.setdefault(host, [])
+    item = (parts.path or "/", name, tuple(forms))
+    if len(lst) < JS_GADGET_PER_HOST and not any(x[:2] == item[:2] for x in lst):
+        lst.append(item)
+
+
+def js_gadgets(host):
+    return list(JS_GADGETS.get((host or "").lower()) or [])
+
+
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]{2,}")
 _CALL_NAMES = ("alert", "confirm", "prompt")
 

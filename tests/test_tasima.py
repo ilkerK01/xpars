@@ -353,6 +353,31 @@ class H(BaseHTTPRequestHandler):
             x = _h.escape(x.replace("'", "\\'"), True)
             self._send('<!doctype html><html><body onload="baslat(\'%s\')">'
                        '<script>function baslat(a){}</script><p>Salon</p></body></html>' % x)
+        elif path in ("/v/arac.js", "/v/aracguvenli.js"):
+            val = qs.get("anahtar", [""])[0]
+            lit = json.dumps(val).replace("<", "\\u003c") if "guvenli" in path \
+                else '"%s"' % val
+            self._send("window.ceviri = %s;" % lit, ctype="application/javascript",
+                       headers={"X-Content-Type-Options": "nosniff"})
+        elif path == "/v/durak.js":
+            self._send("document.title = 'durak';\nfunction git() { location.search = '?' + "
+                       "['durak_kodu', 'M-07'].join('='); }", ctype="application/javascript")
+        elif path == "/durak":
+            self._send(_page("<p>Durak: %s</p><script src=\"/v/durak.js\"></script>"
+                             % qs.get("durak_kodu", ["yok"])[0]))
+        elif path == "/atolye":
+            self._send(_page("<p>Atolye: %s</p>" % qs.get("ad", [""])[0]), headers={
+                "Content-Security-Policy": "default-src 'self'; script-src 'self'; "
+                                           "base-uri 'none'; object-src 'none'"})
+        elif path in ("/dilpaket", "/dilpaketguvenli"):
+            clean = ".replace(/[^a-z]/g, '')" if "guvenli" in path else ""
+            self._send(_page("<p>Dil</p><script>var d = (new URLSearchParams(location.search)"
+                             ".get('d') || 'tr')%s; var s = document.createElement('script'); "
+                             "s.src = '/v/dil/' + d + '.js'; document.head.appendChild(s);"
+                             "</script>" % clean))
+        elif path in ("/notoku", "/notokuguvenli"):
+            self._send(_page(_NOT % ("textContent = d.body.textContent"
+                                     if "guvenli" in path else "innerHTML = d.body.innerHTML")))
         elif path in ("/sonara", "/sonaraguvenli"):
             self._send(_page("<p>Arama alindi</p>"), headers={
                 "Set-Cookie": "son%s=%s; Path=/; HttpOnly" % (
@@ -425,6 +450,16 @@ _AY = (_G + "<script>window.onhashchange=function(){var m=/^#ay-(.+)$/.exec(loca
        "if(m)document.getElementById('g').%s=decodeURIComponent(m[1]);};</script>")
 _GELEN = (_G + "<script>if(document.referrer){var q=new URL(document.referrer).searchParams"
           ".get('q');if(q)document.getElementById('g').%s=q+' ile geldiniz';}</script>")
+_NOT = """<div id="g"></div><script>
+var d = new DOMParser().parseFromString(new URLSearchParams(location.search).get('icerik') || '', 'text/html');
+d.querySelectorAll('script,style,iframe,object,embed,link,meta,base,svg,math,template,form').forEach(function (x) { x.remove(); });
+d.querySelectorAll('*').forEach(function (x) {
+  Array.from(x.attributes).forEach(function (a) { if (/^on/i.test(a.name) || /script:/i.test(a.value.replace(/\\s/g, ''))) x.removeAttribute(a.name); });
+});
+document.getElementById('g').%s;
+</script>"""
+
+
 DOM2 = {
     "kaydir": _IO % "innerHTML",
     "kaydirguvenli": _IO % "textContent",
@@ -822,6 +857,51 @@ def test_per_visitor_stored_value_fires_after_the_source_request_is_replayed(srv
     confirm.run(fs, [])
     got = [f for f in fs if f.get("verified")]
     assert [f["url"].rsplit("/", 1)[1] for f in got] == ["gecmis"], fs
+
+
+def test_parameter_name_built_by_joining_strings_in_an_external_script_is_discovered(srv, tmp_path):
+    from xpars import cli
+    assert domtaint.mine_param_names("u.searchParams.set('sayfa', 2); x = '?' + 'kat' + '=' + v") \
+        == ["kat", "sayfa"]
+    out = str(tmp_path / "r.json")
+    rc = cli.main(["-u", srv + "/durak", "--discover", "--no-confirm", "--rps", "0",
+                   "--no-adapt", "-o", out])
+    assert rc == 0
+    with open(out, encoding="utf-8") as fh:
+        fs = json.load(fh)["findings"]
+    assert [f for f in fs if f["param"] == "durak_kodu" and f["confidence"] == "confirmed"], fs
+
+
+@NEEDS_PW
+def test_same_origin_script_that_echoes_a_parameter_carries_csp_and_path_chains(srv):
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    transport.JS_GADGETS.clear()
+    scanner.scan_url(c, srv + "/v/aracguvenli.js?anahtar=menu", payloads.DEFAULT)
+    fs = scanner.scan_url(c, srv + "/atolye?ad=ebru", payloads.DEFAULT)[0]
+    confirm.run(fs, [])
+    assert fs and not [f for f in fs if f.get("verified")], fs
+    with confirm.Engine(timeout=8.0) as eng:
+        eng.begin(srv + "/dilpaket?d=tr")
+        assert not [o for o in eng.taint_page(srv + "/dilpaket?d=tr") if o.get("verified")]
+        eng.end()
+    transport.JS_GADGETS.clear()
+    scanner.scan_url(c, srv + "/v/arac.js?anahtar=menu", payloads.DEFAULT)
+    assert transport.js_gadgets(srv.split("//", 1)[1])[0][:2] == ("/v/arac.js", "anahtar")
+    fs = scanner.scan_url(c, srv + "/atolye?ad=ebru", payloads.DEFAULT)[0]
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and "/v/arac.js?anahtar=" in got[0]["verified_payload"], fs
+    with confirm.Engine(timeout=8.0) as eng:
+        out = {}
+        for name in ("dilpaket", "dilpaketguvenli", "notoku", "notokuguvenli"):
+            url = "%s/%s?%s" % (srv, name, "d=tr" if "dil" in name else "icerik=%3Cb%3ENot%3C/b%3E")
+            eng.begin(url)
+            out[name] = [o for o in eng.taint_page(url) if o.get("verified")]
+            eng.end()
+    transport.JS_GADGETS.clear()
+    assert out["dilpaket"] and "../v/arac.js" in unquote(out["dilpaket"][0]["poc"]), out["dilpaket"]
+    assert out["notoku"] and "noscript" in out["notoku"][0]["poc"], out["notoku"]
+    assert not out["dilpaketguvenli"] and not out["notokuguvenli"], out
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

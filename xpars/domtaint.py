@@ -1460,6 +1460,9 @@ def records(vals, console_lines):
     return uniq
 
 
+TRAV_PREFIX_RE = re.compile(r"^(?:\.{0,2}/)?(?:[\w\-.]+/)*$")
+
+
 def hits_from(plan, recs, nav_urls, errors, target):
     hits = []
     seen = set()
@@ -1480,6 +1483,14 @@ def hits_from(plan, recs, nav_urls, errors, target):
                                  "canary": found[0][1], "phase": r.get("ph") or "auto",
                                  "whole": True})
             if r.get("lead", 1) != 0:
+                pre = val[:found[0][0]]
+                if sink in SCRIPT_URL_SINKS and pre.endswith("/") and TRAV_PREFIX_RE.match(pre):
+                    k = (sink, found[0][2])
+                    if k not in seen:
+                        seen.add(k)
+                        hits.append({"sink": sink, "source": found[0][2], "snippet": val,
+                                     "canary": found[0][1], "phase": r.get("ph") or "auto",
+                                     "trav": pre})
                 continue
         groups = {}
         for pos, c, src in found:

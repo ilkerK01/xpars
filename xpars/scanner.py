@@ -777,6 +777,9 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
                 pstats["silent_filter"] = True
     else:
         working, blocked = [], 0
+    if method == "GET" and pr.get("refs") and "javascript" in (
+            pr.get("ctfull") or pr.get("ctype") or "").lower():
+        transport.note_js_gadget(url, param, pr.get("char_map"))
     if pr["mode"] == "normal":
         if not (pr["confirmed_any"] or working or (recall and pr["refs"])):
             _log_param(pr, method, url, param,
@@ -1370,6 +1373,11 @@ def _scheme_mode(send, mk, pr):
 
 
 def _late_modes(send, mk, pr):
+    if pr is None:
+        return None
+    ct = (pr.get("ctfull") or pr.get("ctype") or "").lower()
+    if ct and not any(x in ct for x in ("html", "xml", "svg")):
+        return None
     return _scheme_mode(send, mk, pr) or _dropchar_mode(send, mk, pr)
 
 
