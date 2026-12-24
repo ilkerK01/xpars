@@ -378,6 +378,25 @@ class H(BaseHTTPRequestHandler):
         elif path in ("/notoku", "/notokuguvenli"):
             self._send(_page(_NOT % ("textContent = d.body.textContent"
                                      if "guvenli" in path else "innerHTML = d.body.innerHTML")))
+        elif path in ("/akis.xml", "/akisguvenli.xml"):
+            t = qs.get("baslik", [""])[0]
+            if "guvenli" in path:
+                t = _h.escape(t, True)
+            self._send('<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0"><channel>'
+                       "<title>%s</title></channel></rss>" % t,
+                       ctype="application/xml; charset=utf-8")
+        elif path in ("/bagis", "/bagisguvenli"):
+            v = qs.get("amac", [""])[0]
+            if re.search(r"<script|<svg|<img|<iframe|javascript:|alert\(|"
+                         r"on(?:error|load|focus|click|mouse\w+|pointer\w+)\s*=", v, re.I):
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(2)
+                except OSError:
+                    pass
+                return
+            self._send(_page("<p>Amac: %s</p>" % (_h.escape(v, True) if "guvenli" in path
+                                                    else v)))
         elif path in ("/sonara", "/sonaraguvenli"):
             self._send(_page("<p>Arama alindi</p>"), headers={
                 "Set-Cookie": "son%s=%s; Path=/; HttpOnly" % (
@@ -902,6 +921,21 @@ def test_same_origin_script_that_echoes_a_parameter_carries_csp_and_path_chains(
     assert out["dilpaket"] and "../v/arac.js" in unquote(out["dilpaket"][0]["poc"]), out["dilpaket"]
     assert out["notoku"] and "noscript" in out["notoku"][0]["poc"], out["notoku"]
     assert not out["dilpaketguvenli"] and not out["notokuguvenli"], out
+
+
+@NEEDS_PW
+def test_xml_document_and_a_firewall_that_drops_the_connection_are_confirmed(srv):
+    got = _confirmed(srv + "/akis.xml?baslik=Yeni")
+    assert got and "1999/xhtml" in got[0]["verified_payload"], got
+    assert not _confirmed(srv + "/akisguvenli.xml?baslik=Yeni")
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    fs = scanner.scan_url(c, srv + "/bagis?amac=kitap", payloads.DEFAULT)[0]
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and not re.search(r"on(?:error|load|focus)\s*=", got[0]["verified_payload"]), fs
+    fs = scanner.scan_url(c, srv + "/bagisguvenli?amac=kitap", payloads.DEFAULT)[0]
+    confirm.run(fs, [])
+    assert not [f for f in fs if f.get("verified")], fs
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():
