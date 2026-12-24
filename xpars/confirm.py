@@ -1161,6 +1161,16 @@ class Engine:
             return False
         contexts = f.get("contexts") or ([f.get("context")] if f.get("context") else [])
         cands = _marker_variants(f.get("working_payloads"), m)
+        if f.get("drop_char"):
+            dc = f["drop_char"]
+            cands = []
+            for wp in f.get("working_payloads") or []:
+                keep = any(n + "(" in wp for n in ("alert", "confirm", "prompt"))
+                edge = ("<" + dc) in wp
+                for v in _marker_variants([wp.replace(dc, "")], m):
+                    v = transport.drop_insert(v, dc, keep, edge)
+                    if v not in cands:
+                        cands.append(v)
         seen = set(cands)
         for p in _finding_candidates(contexts, m):
             if p not in seen:

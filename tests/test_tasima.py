@@ -330,6 +330,29 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(_page("<p>Kayit: %s</p>" % (
                     _h.escape(x, True) if path.endswith("guvenli") else x)))
+        elif path in ("/takma", "/takmaguvenli"):
+            x = qs.get("ad", [""])[0]
+            seen = x.replace("_", "") if path == "/takmaguvenli" else x
+            if re.search(r"<\s*[a-z]|on\w+\s*=|script", seen, re.I):
+                self._send("Engellendi", 403)
+            else:
+                self._send(_page("<p>Takma ad: %s</p>" % x.replace("_", "")))
+        elif path in ("/yayin", "/yayinguvenli"):
+            x = qs.get("web", [""])[0]
+            x = re.sub(r"[\x00-\x20]", "", x)
+            if path == "/yayin":
+                x = re.sub(r"javascript:", "", x, flags=re.I)
+            else:
+                while re.search(r"javascript:", x, re.I):
+                    x = re.sub(r"javascript:", "", x, flags=re.I)
+            self._send(_page('<a href="%s">Yayinevi</a>' % _h.escape(x, True)))
+        elif path in ("/salon", "/salonguvenli"):
+            x = qs.get("ad", [""])[0]
+            if path == "/salonguvenli":
+                x = x.replace("\\", "\\\\")
+            x = _h.escape(x.replace("'", "\\'"), True)
+            self._send('<!doctype html><html><body onload="baslat(\'%s\')">'
+                       '<script>function baslat(a){}</script><p>Salon</p></body></html>' % x)
         elif path == "/vitrin2":
             self._send(_page('<a href="/randevu">r</a><a href="/sikayet">s</a>'
                              '<a href="/basvuru">b</a>'))
@@ -658,6 +681,41 @@ def test_value_that_must_keep_its_format_is_probed_around_the_original(srv):
                 if f.get("working_payloads")]
     assert not [f for f in _scan(srv + "/ilguvenli?d=Bursa")["findings"]
                 if f.get("working_payloads")]
+
+
+def test_character_deleted_after_the_check_carries_keywords_past_it(srv):
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    fs = [f for f in scanner.scan_url(c, srv + "/takma?ad=gezgin_1", payloads.DEFAULT)[0]
+          if f.get("drop_char")]
+    assert fs and fs[0]["drop_char"] == "_" and fs[0]["how"] == "char-drop-bypass", fs
+    assert "<_" in fs[0]["working_payloads"][0]
+    assert not [f for f in scanner.scan_url(c, srv + "/takmaguvenli?ad=gezgin_1",
+                                            payloads.DEFAULT)[0]
+                if f.get("working_payloads")]
+
+
+def test_scheme_removed_once_is_rebuilt_and_backslash_frees_the_handler_string(srv):
+    fs = [f for f in _scan(srv + "/yayin?web=https://yayin.example/")["findings"]
+          if f.get("working_payloads")]
+    assert fs and fs[0]["working_payloads"][0].startswith("javasjavascript:cript:"), fs
+    assert not [f for f in _scan(srv + "/yayinguvenli?web=https://yayin.example/")["findings"]
+                if f.get("working_payloads")]
+    fs = [f for f in _scan(srv + "/salon?ad=mavi")["findings"] if f.get("working_payloads")]
+    assert fs and fs[0]["working_payloads"][0].startswith("\\"), fs
+    assert not [f for f in _scan(srv + "/salonguvenli?ad=mavi")["findings"]
+                if f.get("working_payloads")]
+
+
+@NEEDS_PW
+def test_filter_bypasses_fire_in_the_browser(srv):
+    fs = scanner.scan_url(http.Client(timeout=5, rps=0, adapt=False),
+                          srv + "/takma?ad=gezgin_1", payloads.DEFAULT)[0]
+    confirm.run(fs, [])
+    got = [f for f in fs if f.get("verified")]
+    assert got and "<_" in got[0]["verified_payload"], fs
+    assert _confirmed(srv + "/yayin?web=https://yayin.example/")
+    assert _confirmed(srv + "/salon?ad=mavi")
+    assert not _confirmed(srv + "/salonguvenli?ad=mavi")
 
 
 def test_message_shapes_cover_arrays_nesting_and_numbers():

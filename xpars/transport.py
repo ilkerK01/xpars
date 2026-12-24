@@ -81,6 +81,23 @@ def keep_specs(value):
     return [{"k": "keep", "post": KEEP_SEP + value}, {"k": "keep", "pre": value}]
 
 
+_ALPHA_RUN_RE = re.compile(r"[A-Za-z]{2,}")
+_CALL_NAMES = ("alert", "confirm", "prompt")
+
+
+def drop_insert(payload, ch, keep_call=False, edge=False):
+    def sub(m):
+        w = m.group(0)
+        if keep_call and w in _CALL_NAMES:
+            return w
+        k = len(w) // 2
+        return w[:k] + ch + w[k:]
+    out = _ALPHA_RUN_RE.sub(sub, payload)
+    if edge:
+        out = re.sub(r"<(/?)(?=[A-Za-z])", lambda m: "<" + m.group(1) + ch, out)
+    return out
+
+
 REJECT_CODES = (400, 404, 409, 412, 415, 422, 500)
 _MAIL_RE = re.compile(r"[^@\s]+@([^@\s]+\.[^@\s]+)")
 
