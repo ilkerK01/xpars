@@ -609,7 +609,9 @@ def breaks_survive(payload, char_map):
             return False
         return True
     if '"' in p or "'" in p:
-        return bool(char_map.get('"', False) or char_map.get("'", False))
+        if char_map.get('"', False) or char_map.get("'", False):
+            return True
+        return p[:1] == "\\" and bool(char_map.get("\\", False))
     return True
 
 

@@ -136,6 +136,9 @@ def _dedup_forms(forms):
     return out
 
 
+DISCOVER_LITE = 8
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="xpars")
     p.add_argument("--get", action="store_true")
@@ -723,6 +726,7 @@ def _main(argv=None):
             dmethod = "POST" if (args.discover_method or "").upper() == "POST" else "GET"
             print("[kesif-param] %d parametre adi, yontem %s" % (len(wl), dmethod))
             sample = []
+            lite = set()
             seen_paths = set()
             per_host_n = {}
             for u in list(targets) + list(permitted):
@@ -732,6 +736,11 @@ def _main(argv=None):
                 if pkey in seen_paths:
                     continue
                 if args.discover_endpoints and per_host_n.get(pkey[0], 0) >= args.discover_endpoints:
+                    if per_host_n.get(pkey[0], 0) < args.discover_endpoints * DISCOVER_LITE:
+                        seen_paths.add(pkey)
+                        per_host_n[pkey[0]] = per_host_n.get(pkey[0], 0) + 1
+                        lite.add(u)
+                        sample.append(u)
                     continue
                 seen_paths.add(pkey)
                 per_host_n[pkey[0]] = per_host_n.get(pkey[0], 0) + 1
@@ -740,17 +749,46 @@ def _main(argv=None):
             added_posts = []
             for u in sample:
                 wl_u = wl
+                mined = []
+                fixed = {}
                 try:
-                    mined = domtaint.mine_param_names(client.get(u).text)
+                    page_text = client.get(u).text
+                    mined = domtaint.mine_param_names(page_text)
+                    fixed = domtaint.mine_param_values(page_text)[1]
                     if mined:
                         wl_u = mined + [w for w in wl if w not in set(mined)]
                 except Exception:
                     pass
+                if u in lite:
+                    if not mined:
+                        continue
+                    wl_u = mined
                 try:
                     found = discover_mod.discover(client, u, method=dmethod,
                                                   wordlist=wl_u, chunk=args.discover_chunk)
                 except Exception:
                     found = []
+                if fixed and dmethod == "GET":
+                    rest = [n for n in mined if n not in found and n not in fixed]
+                    base2 = u
+                    for fk, fv in fixed.items():
+                        if fk not in found:
+                            base2 = paramlib.add_param(base2, fk, fv)
+                    if rest and base2 != u:
+                        try:
+                            found2 = discover_mod.discover(client, base2, method="GET",
+                                                           wordlist=rest)
+                        except Exception:
+                            found2 = []
+                        if found2:
+                            newu = base2
+                            for name in found2:
+                                newu = paramlib.add_param(newu, name, "1")
+                            targets = list(targets) + [newu]
+                            added_targets.append(newu)
+                            discovered.append({"url": base2, "method": "GET", "params": found2})
+                            print("[kesif-param] %s -> %d bagimli parametre: %s"
+                                  % (base2, len(found2), ", ".join(found2)))
                 if found:
                     discovered.append({"url": u, "method": dmethod, "params": found})
                     print("[kesif-param] %s -> %d gizli parametre: %s"

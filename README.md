@@ -138,6 +138,21 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
 - **Error-page awareness.** If a page returns 403 but still reflects the input raw (its
   own error page), that is not treated as a WAF block; context and payload testing
   continues.
+- **Backslash left raw.** When a script string escapes its quote (`\'`) but lets the
+  backslash through, a payload that brings its own backslash (`\';alert(1)//`) is sent;
+  an endpoint that doubles the backslash first is left alone.
+- **Decoding after the filter.** If the filter removes or encodes `<` and `>` and the
+  value is HTML-entity or JS-escape decoded afterwards, `&lt;svg onload=...&gt;`,
+  `&#60;...&#62;` and `\u003c...\u003e` forms are tried next to the percent-encoded ones.
+- **Allow-list sanitizers.** When plain `<` is encoded but `<b>` or `<a href>` comes back
+  as markup, a small set of allowed-tag payloads is sent (`<a href=javascript:...>`,
+  entity- and whitespace-split schemes, handlers on allowed tags). A sanitizer that
+  checks the scheme is not reported.
+- **Single-pass removal.** If a payload candidate exists but nothing lands, one probe
+  shows which tokens the filter deletes (`<script`, `onerror=`, `javascript:`, ...).
+  Payloads are then rebuilt with each deleted token nested in itself or in another
+  deleted token (`<scr<scriptipt>`), or in mixed case, at most 14 requests. A filter
+  that loops until nothing is left is not reported.
 - **JSON awareness.** Reflections in a `application/json` body are marked `medium` (a pure
   JSON API is usually not executable); `<script type="application/json">` data blocks are
   not mistaken for executable script unless a real `</script>` breakout exists.
@@ -187,6 +202,13 @@ any factor that changes on its own (false-positive guard). It then splits the wo
 into chunks, sends each chunk in one request, and binary-searches any anomalous chunk down
 to the single responsible parameter, verifying each candidate with a second request. Found
 parameters feed straight into the XSS engine (context → payload → browser confirmation).
+
+Names found in the page itself (form fields, `URLSearchParams` calls and object
+literals, query strings inside scripts) are tried first. Endpoints beyond
+`--discover-endpoints` are still checked with their own page-derived names only. When the
+page shows a literal value next to a name (`{debug: '1', id: n}` or `?debug=1&id=`), the
+other names are tested again with that value fixed, which finds parameters that only
+reflect while a sibling parameter is set.
 
 - `--discover-full` — larger embedded wordlist (`xpars/data/params.txt`).
 - `--param-wordlist file.txt` — your own list (e.g. SecLists).
@@ -285,6 +307,34 @@ these with a tick and moves them to the `-confirmed` detect file.
   escapes for the 1.x line and follows custom interpolation symbols
   (`$interpolateProvider.startSymbol('[[')`). Input that already lands inside an
   expression is tested as a bare expression.
+  The expression probe also runs on pages without a known framework when the document
+  contains `{{`, which covers hand-written template code.
+- **Structured parameters.** A query value that is JSON, or base64 of JSON, is decoded;
+  each string field gets its own canary and the value is re-encoded, first all fields at
+  once and then one field at a time so that fields the page validates keep their
+  original value. The finding names the field (`query:state.user.name`).
+- **Prototype pollution.** Property names read by the page's scripts are sent as
+  `__proto__[name]`, `__proto__.name` and `constructor[prototype][name]` in the query and
+  the fragment; a canary that reaches a sink is confirmed with a payload. One extra page
+  load, only on pages whose scripts parse the address, at most three pages per script
+  shape and host.
+- **Weak origin checks.** A partial string or regular expression compared against
+  `event.origin` (`indexOf('//pay.example')`, `endsWith('example.com')`,
+  `/^https:\/\/app\.example/`) is turned into an origin an attacker could register and
+  used for the message.
+- **Content Security Policy.** When a reflected payload lands but does not run and the
+  response carries a policy, the confirmation tries what the policy leaves open: a nonce
+  that is identical across responses, a missing `base-uri` next to nonce-based scripts,
+  `data:`, `https:` or `*` in `script-src`, and same-origin endpoints found during the
+  scan that answer with script and reflect a parameter (JSONP). The note says which one
+  worked.
+- **Timers started by a click.** After the interaction step the confirmation waits for
+  timers the click handlers start (up to 2.5 s).
+- **Frames without a script context.** A frame that never gets one (for example a
+  `javascript:` frame inside a `sandbox` frame) is detected with a 1.2 s probe and left
+  out; evaluating in it would block forever.
+- **Pages beyond `--taint-pages`.** A page whose inline code or script set has not been
+  seen on the host is still traced, up to five times the limit.
 - **Clicks stay on the page.** Elements nested in a link or a submit button are clicked so
   that the page's own handlers run, but the link's navigation and the form's submission
   are cancelled afterwards (`javascript:` targets excepted). Every window a page opens on

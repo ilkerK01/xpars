@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 import secrets
@@ -39,9 +40,37 @@ INPUT_NAME_RE = re.compile(r"""<(?:input|textarea|select)\b[^>]*\bname\s*=\s*["'
                            re.IGNORECASE)
 
 
+USP_OBJ_RE = re.compile(r"URLSearchParams\(\s*\{([^}]{1,600})\}")
+USP_KEY_RE = re.compile(r"""["'`]?([A-Za-z_][\w\-]{0,39})["'`]?\s*:\s*(?:["'`]([^"'`\n]{0,30})["'`])?""")
+QS_LIT_RE = re.compile(r"""[?&]([A-Za-z0-9_.\-]{1,40})=([A-Za-z0-9_\-]{1,20})(?=[&"'`#\s<])""")
+FIXED_MAX = 4
+
+
+def mine_param_values(text):
+    names = []
+    fixed = {}
+    blob = text or ""
+    for m in USP_OBJ_RE.finditer(blob):
+        for k in USP_KEY_RE.finditer(m.group(1)):
+            if k.group(1) not in names:
+                names.append(k.group(1))
+            if k.group(2) and k.group(1) not in fixed and len(fixed) < FIXED_MAX:
+                fixed[k.group(1)] = k.group(2)
+    for m in QS_LIT_RE.finditer(blob):
+        if m.group(1) not in names:
+            names.append(m.group(1))
+        if m.group(1) not in fixed and len(fixed) < FIXED_MAX:
+            fixed[m.group(1)] = m.group(2)
+    return names[:40], fixed
+
+
 def mine_param_names(text, limit=60):
     out = []
     seen = set()
+    for n in mine_param_values(text)[0]:
+        if n not in seen:
+            seen.add(n)
+            out.append(n)
     for rx in PARAM_NAME_RES + (INPUT_NAME_RE,):
         for m in rx.finditer(text or ""):
             n = m.group(1)
@@ -362,6 +391,131 @@ class Plan:
         return [src for c, src in self.canaries.items() if c in t]
 
 
+STRUCT_LEAVES = 6
+PP_PROPS = 40
+PP_HINT_RE = re.compile(r"URLSearchParams|location\s*\.\s*(?:search|hash|href)|deparam|parseQuery"
+                        r"|querystring|\bqs\b|extend\(|merge\(|assign\(")
+
+
+def decode_structured(value):
+    v = (value or "").strip()
+    if len(v) < 2 or len(v) > 8000:
+        return None
+    if v[:1] in "{[":
+        try:
+            obj = json.loads(v)
+        except Exception:
+            return None
+        return ("json", obj) if leaf_paths(obj) else None
+    if not re.fullmatch(r"[A-Za-z0-9+/_\-]{8,}={0,2}", v):
+        return None
+    urlsafe = "-" in v or "_" in v
+    try:
+        raw = (base64.urlsafe_b64decode if urlsafe else base64.b64decode)(v + "=" * (-len(v) % 4))
+        text = raw.decode("utf-8")
+    except Exception:
+        return None
+    if text[:1] not in "{[":
+        return None
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not leaf_paths(obj):
+        return None
+    return ("b64u" if urlsafe else "b64") + ("" if v.endswith("=") or len(v) % 4 == 0 else "n"), obj
+
+
+def leaf_paths(obj, limit=STRUCT_LEAVES):
+    out = []
+
+    def walk(v, path, depth):
+        if len(out) >= limit or depth > 5:
+            return
+        if isinstance(v, str):
+            out.append(path)
+        elif isinstance(v, dict):
+            for k, x in list(v.items())[:40]:
+                walk(x, path + (k,), depth + 1)
+        elif isinstance(v, list):
+            for i, x in enumerate(v[:6]):
+                walk(x, path + (i,), depth + 1)
+
+    walk(obj, (), 0)
+    return out
+
+
+def set_leaves(obj, values):
+    def walk(v, path):
+        if path in values:
+            return values[path]
+        if isinstance(v, dict):
+            return {k: walk(x, path + (k,)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, path + (i,)) for i, x in enumerate(v)]
+        return v
+
+    return walk(obj, ())
+
+
+def encode_structured(enc, obj):
+    text = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    if enc == "json":
+        return text
+    fn = base64.urlsafe_b64encode if enc.startswith("b64u") else base64.b64encode
+    out = fn(text.encode("utf-8")).decode("ascii")
+    return out.rstrip("=") if enc.endswith("n") else out
+
+
+def struct_params(url):
+    out = {}
+    try:
+        pairs = parse_qsl(urlsplit(url.split("#")[0]).query, keep_blank_values=True)
+    except Exception:
+        return out
+    for k, v in pairs:
+        dec = decode_structured(v)
+        if dec and k not in out:
+            out[k] = dec
+    return out
+
+
+def struct_name(param, path):
+    return "%s\x1f%s" % (param, json.dumps(list(path)))
+
+
+def struct_split(name):
+    param, _, path = name.partition("\x1f")
+    return param, tuple(json.loads(path or "[]"))
+
+
+def struct_url(url, param, enc, obj, values):
+    base, _, frag = url.partition("#")
+    parts = urlsplit(base)
+    new = encode_structured(enc, set_leaves(obj, values))
+    qv = [(k, new if k == param else v)
+          for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(qv, quote_via=quote, safe=""), frag))
+
+
+def pp_url(url, values):
+    base, _, frag = url.partition("#")
+    parts = urlsplit(base)
+    qs = []
+    for prop, v in values.items():
+        ev = quote(v, safe="")
+        ep = quote(prop, safe="")
+        qs.append("__proto__[%s]=%s" % (ep, ev))
+        qs.append("__proto__.%s=%s" % (ep, ev))
+        qs.append("constructor[prototype][%s]=%s" % (ep, ev))
+    query = "&".join(([parts.query] if parts.query else []) + qs)
+    if not frag:
+        frag = "&".join("__proto__[%s]=%s" % (quote(p, safe=""), frag_quote(v))
+                        for p, v in values.items())
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, frag))
+
+
 def frag_quote(v):
     return quote(v, safe="/:()'!*,;=?@$~[]{}|^\\")
 
@@ -402,10 +556,27 @@ ORIGIN_IDENT_RE = re.compile(
     r"""|([A-Za-z_$][\w$.]{0,60})\s*[!=]==?\s*[\w$.]*\borigin\b""")
 
 
+ORIGIN_LIT_RE = re.compile(
+    r"""origin\s*\.\s*(?:indexOf|includes|startsWith|endsWith|search|match|lastIndexOf)\(\s*"""
+    r"""(?:["'`]([^"'`\n]{2,80})["'`]|/((?:\\.|[^/\n]){2,80})/)"""
+    r"""|/((?:\\.|[^/\n]){2,80})/[a-z]*\s*\.\s*(?:test|exec)\(\s*[\w$.]*origin\b""")
+
+
+def _partial_host(lit):
+    h = re.sub(r"\\(.)", r"\1", lit or "")
+    h = re.sub(r"^\^?(?:https?\??:)?/*", "", h).rstrip("$/")
+    h = re.sub(r"[^A-Za-z0-9.\-]", "", h).strip(".-").lower()
+    return h if len(h) >= 2 else ""
+
+
 def mine_handler_hosts(text, limit=4, page_text=""):
     out = mine_origin_hints(text, limit)
     if "origin" not in (text or ""):
         return out
+    for m in ORIGIN_LIT_RE.finditer(text):
+        h = _partial_host(m.group(1) or m.group(2) or m.group(3))
+        if h and h not in out and len(out) < limit:
+            out.append(h)
 
     def take(blob):
         for m in HANDLER_HOST_RE.finditer(blob):

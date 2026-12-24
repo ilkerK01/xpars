@@ -37,6 +37,14 @@ def _sanitize(v, allowed):
 
 _HASH = "var p=location.hash.substr(1);"
 _SRCH = "var p=location.search.substr(1);"
+DOM_URLS = {
+    "tiklagecik": "?bolum=ozellik",
+    "b64json": "?durum=eyJhZCI6IkF5c2UiLCJhZGltIjoyfQ==",
+    "jsonalan": "?ayar=%7B%22baslik%22%3A%22Satis%22%2C%22tur%22%3A%22cizgi%22%7D",
+    "proto": "?filtre[renk]=mavi",
+    "msgzayif": "",
+    "sablon": "?ad=Ayse",
+}
 DOM_PAGES = {
     "ahref": "<script>%svar a=document.createElement('a');a.href=p;a.textContent='git';"
              "document.body.appendChild(a);</script>" % _HASH,
@@ -108,6 +116,37 @@ DOM_PAGES = {
                 "var v=localStorage.tema;if(v){document.getElementById('o').innerHTML=v;}</script>",
     "depoalan": "<div id=o></div><script>var a=JSON.parse(localStorage.getItem('profil')||'{}');"
                 "if(a.ad){document.getElementById('o').innerHTML=a.ad;}</script>",
+    "olucerceve": "<iframe sandbox='' srcdoc='<p>a</p><iframe src=javascript:alert(1)>"
+                  "</iframe>'></iframe><div id=o></div><script>%s"
+                  "document.getElementById('o').innerHTML=decodeURIComponent(p);</script>" % _HASH,
+    "tiklagecik": "<button id=t>goster</button><div id=o></div><script>"
+                  "document.getElementById('t').addEventListener('click',function(){"
+                  "var b=new URLSearchParams(location.search).get('bolum')||'';"
+                  "setTimeout(function(){document.getElementById('o').innerHTML='<h2>'+b+'</h2>';"
+                  "},400);});</script>",
+    "b64json": "<div id=o></div><script>try{var d=JSON.parse(atob(new URLSearchParams("
+               "location.search).get('durum')||''));document.getElementById('o').innerHTML="
+               "'Selam '+d.ad+' '+Number(d.adim);}catch(e){}</script>",
+    "jsonalan": "<div id=o></div><script>try{var a=JSON.parse(new URLSearchParams("
+                "location.search).get('ayar')||'{}');if(a.tur==='cizgi'||a.tur==='sutun'){"
+                "document.getElementById('o').innerHTML='<h3>'+a.baslik+'</h3>';}}catch(e){}"
+                "</script>",
+    "proto": "<div id=o></div><script>function coz(q){var c={};new URLSearchParams(q).forEach("
+             "function(v,k){var p=k.split(/\\[|\\]/).filter(Boolean),h=c;"
+             "for(var i=0;i<p.length-1;i++){if(h[p[i]]===undefined)h[p[i]]={};h=h[p[i]];}"
+             "if(p.length)h[p[p.length-1]]=v;});return c;}var istek=coz(location.search);"
+             "var ayar={sutun:3};if(ayar.altyazi)document.getElementById('o').innerHTML="
+             "ayar.altyazi;</script>",
+    "msgzayif": "<div id=o></div><script>window.addEventListener('message',function(e){"
+                "if(e.origin.indexOf('//odeme.ornek')===-1)return;"
+                "if(e.data&&e.data.durum)document.getElementById('o').innerHTML=e.data.durum;"
+                "});</script>",
+    "sablon": "<div id=s><p>Sayin %s, {{magaza}} hos geldiniz.</p></div><script>"
+              "var kapsam={magaza:'Pazar'};var g=document.createTreeWalker("
+              "document.getElementById('s'),NodeFilter.SHOW_TEXT),d;while((d=g.nextNode())){"
+              "d.nodeValue=d.nodeValue.replace(/\\{\\{(.+?)\\}\\}/g,function(_,i){"
+              "try{return new Function('k','with(k){return ('+i+')}')(kapsam);}"
+              "catch(h){return '';}});}</script>",
     "guvenli": "<script>%svar a=document.createElement('a');"
                "a.href='/ara?q='+encodeURIComponent(p);a.textContent='git';"
                "document.body.appendChild(a);</script>" % _HASH,
@@ -118,10 +157,12 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, body, code=200):
+    def _send(self, body, code=200, headers=None, ctype="text/html; charset=utf-8"):
         data = body.encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
+        for hk, hv in (headers or {}).items():
+            self.send_header(hk, hv)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -169,6 +210,10 @@ class H(BaseHTTPRequestHandler):
                            % (_h.escape(k, True), _h.escape(x[0], True))
                            for k, x in parse_qs(parts.query, keep_blank_values=True).items())
             self._send(_page("<form>%s</form>" % rows))
+        elif parts.path == "/dom/sablon":
+            import html as _h
+            ad = parse_qs(parts.query, keep_blank_values=True).get("ad", ["Ayse"])[0]
+            self._send(_page(DOM_PAGES["sablon"] % _h.escape(ad, True)))
         elif parts.path.startswith("/dom/"):
             self._send(_page(DOM_PAGES.get(parts.path[5:], "yok")))
         elif parts.path == "/sizinti":
@@ -198,6 +243,55 @@ class H(BaseHTTPRequestHandler):
             from urllib.parse import unquote as _u
             safe = _h.escape(v, True)
             self._send(_page("<div>%s</div>" % (_u(safe) if parts.path == "/cift" else safe)))
+        elif parts.path in ("/ters", "/tersguvenli"):
+            x = v.replace("\\", "\\\\") if parts.path == "/tersguvenli" else v
+            x = x.replace("'", "\\'").replace('"', '\\"').replace("<", "&lt;").replace(">", "&gt;")
+            self._send(_page("<p id=k></p><script>var kod = '%s';"
+                             "document.getElementById('k').textContent = kod;</script>" % x))
+        elif parts.path in ("/varlik", "/varlikguvenli"):
+            import html as _h
+            x = v.replace("<", "").replace(">", "")
+            self._send(_page("<p>%s</p>" % (_h.unescape(x) if parts.path == "/varlik" else x)))
+        elif parts.path in ("/temiz", "/temizguvenli"):
+            import html as _h
+            out = []
+            pos = 0
+            for m in re.finditer(r"<(/?)(b|i|a)((?:\s+[^<>]*)?)>", v, re.I):
+                out.append(_h.escape(v[pos:m.start()]))
+                pos = m.end()
+                href = re.search(r"href\s*=\s*[\"']?([^\s\"'>]+)", m.group(3) or "", re.I)
+                if m.group(2).lower() == "a" and not m.group(1) and href and (
+                        parts.path == "/temiz" or re.match(r"(?i)https?://|/", href.group(1))):
+                    out.append('<a href="%s">' % _h.escape(href.group(1), True))
+                else:
+                    out.append("<%s%s>" % (m.group(1), m.group(2).lower()))
+            out.append(_h.escape(v[pos:]))
+            self._send(_page("<div class=ozet>%s</div>" % "".join(out)))
+        elif parts.path in ("/tekgecis", "/cokgecis"):
+            rx = re.compile(r"</?script|on\w+\s*=|javascript:", re.I)
+            x = rx.sub("", v)
+            while parts.path == "/cokgecis" and rx.search(x):
+                x = rx.sub("", x)
+            self._send(_page("<p>Etiket: %s</p>" % x))
+        elif parts.path in ("/nonce", "/noncedegisen"):
+            import secrets as _s
+            n = "c2FiaXQtbm9uY2U" if parts.path == "/nonce" else _s.token_urlsafe(12)
+            self._send(_page("<script nonce='%s'>var t=1;</script><p>%s</p>" % (n, v)),
+                       headers={"Content-Security-Policy":
+                                "default-src 'self'; script-src 'nonce-%s'; base-uri 'none'" % n})
+        elif parts.path == "/cspself":
+            self._send(_page("<p>%s</p>" % v), headers={
+                "Content-Security-Policy": "default-src 'self'; script-src 'self'; base-uri 'none'"})
+        elif parts.path == "/jsonp":
+            cb = parse_qs(parts.query, keep_blank_values=True).get("callback", ["cb"])[0]
+            self._send('%s({"durum":1});' % cb, ctype="application/javascript")
+        elif parts.path == "/bagimli":
+            qs = parse_qs(parts.query, keep_blank_values=True)
+            if qs.get("ac", [""])[0] == "1" and "no" in qs:
+                self._send(_page("<p>Izlem: %s</p>" % qs["no"][0]))
+            else:
+                self._send(_page("<p>Durum iyi</p><script>function ac(n){var p=new URLSearchParams("
+                                 "{ac: '1', no: n});return '/bagimli?'+p.toString();}</script>"))
         elif parts.path == "/hep400":
             self._send("Bad request", 400)
         elif parts.path == "/yok":
@@ -362,6 +456,8 @@ def test_whole_fragment_and_query_reach_url_sinks(srv):
         for name in DOM_PAGES:
             sep = "?" if name in ("assign", "svga") else "#"
             url = "%s/dom/%s%s//example.org/yol" % (srv, name, sep)
+            if name in DOM_URLS:
+                url = "%s/dom/%s%s" % (srv, name, DOM_URLS[name])
             eng.begin(url)
             got[name] = [o for o in eng.taint_page(url) if o.get("verified")]
             eng.end()
@@ -371,6 +467,13 @@ def test_whole_fragment_and_query_reach_url_sinks(srv):
         else:
             assert got[name], name
     assert not any(HITS.get(k) for k in ("/detay", "/api/sil", "/api/es")), HITS
+    assert got["b64json"][0]["sources"] == ["query:durum.ad"]
+    assert "base64 JSON" in got["b64json"][0]["note"]
+    assert got["jsonalan"][0]["sources"] == ["query:ayar.baslik"]
+    assert got["proto"][0]["sources"] == ["prototip:__proto__[altyazi]"]
+    assert "__proto__[altyazi]=" in got["proto"][0]["poc"]
+    assert "odeme.ornek" in got["msgzayif"][0]["note"]
+    assert "constructor" in got["sablon"][0]["verified_payload"]
     assert any("setTimeout" in o["sinks"] for o in got["butce"]), got["butce"]
     assert "goster" in got["yazma"][0]["note"]
     assert got["depoalan"][0]["sources"] == ["localStorage:profil"]
@@ -552,3 +655,105 @@ def test_json_valued_storage_keeps_its_shape():
     assert domtaint.store_value(domtaint.store_template(None, ["ad"], info, "l", "tema"), "C") == "C"
     assert domtaint.parse_error("pageerror", "Unexpected token 'x', \"xt1\" is not valid JSON")
     assert not domtaint.parse_error("pageerror", "xt1 is not defined")
+
+
+def _confirmed(srv, path, extra=()):
+    fs = _scan(srv + path)["findings"]
+    for e in extra:
+        fs = fs + _scan(srv + e)["findings"]
+    confirm.run(fs, [])
+    return [f for f in fs if f.get("verified")]
+
+
+def test_backslash_left_raw_breaks_an_escaped_script_string(srv):
+    got = _confirmed(srv, "/ters?q=YAZ20")
+    assert got and got[0]["verified_payload"].startswith("\\'"), got
+    assert not _confirmed(srv, "/tersguvenli?q=YAZ20")
+
+
+def test_entities_decoded_after_the_filter_are_found(srv):
+    got = _confirmed(srv, "/varlik?q=Bakim")
+    assert got and "&" in got[0]["verified_payload"], got
+    assert not _confirmed(srv, "/varlikguvenli?q=Bakim")
+
+
+def test_allowlist_sanitizer_that_keeps_script_urls_is_found(srv):
+    got = _confirmed(srv, "/temiz?q=%3Cb%3EYeni%3C/b%3E")
+    assert got and got[0]["probe"] == "sanitizer", got
+    assert "javascript:" in got[0]["verified_payload"]
+    assert not _confirmed(srv, "/temizguvenli?q=%3Cb%3EYeni%3C/b%3E")
+
+
+def test_single_pass_removal_is_beaten_by_nesting(srv):
+    got = _confirmed(srv, "/tekgecis?q=moda")
+    assert got and got[0]["how"].startswith("browser-execution"), got
+    assert "tek geciste" in got[0]["note"]
+    assert not _confirmed(srv, "/cokgecis?q=moda")
+
+
+def test_csp_with_a_fixed_nonce_or_a_same_origin_script_endpoint_is_bypassed(srv):
+    got = _confirmed(srv, "/nonce?q=toplanti")
+    assert got and "nonce her yanitta ayni" in got[0]["note"], got
+    assert not _confirmed(srv, "/noncedegisen?q=toplanti")
+    assert not _confirmed(srv, "/cspself?q=toplanti")
+    got = _confirmed(srv, "/cspself?q=toplanti", extra=("/jsonp?callback=cb",))
+    assert [f["param"] for f in got] == ["q"] and "/jsonp?callback=" in got[0]["note"], got
+
+
+def test_csp_candidates_follow_the_policy():
+    f = {"url": "http://h.example/x?q=1"}
+    two = ["script-src 'nonce-abc'; base-uri 'none'"] * 2
+    assert any('nonce="abc"' in p for p, _ in confirm._csp_candidates(two, f, "xq11qx"))
+    moving = ["script-src 'nonce-abc'; base-uri 'none'", "script-src 'nonce-def'; base-uri 'none'"]
+    assert confirm._csp_candidates(moving, f, "xq11qx") == []
+    nobase = confirm._csp_candidates(["script-src 'nonce-abc'", "script-src 'nonce-xyz'"], f, "xq11qx")
+    assert nobase and all("<base href=" in p for p, _ in nobase)
+    wide = confirm._csp_candidates(["script-src https: 'unsafe-inline'"], f, "xq11qx")
+    assert any("xpars-origin.invalid/xq11qx.js" in p for p, _ in wide)
+    assert confirm._csp_candidates(["img-src 'self'"], f, "xq11qx") == []
+
+
+def test_a_parameter_that_needs_a_sibling_value_is_discovered(srv):
+    from xpars import cli
+    import json
+    import tempfile
+    d = tempfile.mkdtemp()
+    lst = os.path.join(d, "u.txt")
+    out = os.path.join(d, "o.json")
+    open(lst, "w", encoding="utf-8").write(srv + "/bagimli\n")
+    cli.main(["--urls", lst, "--no-waf", "--rps", "50", "-o", out, "--run-dir",
+              os.path.join(d, "runs")])
+    res = json.load(open(out, encoding="utf-8"))
+    hit = [f for f in res["findings"] if f.get("param") == "no"]
+    assert hit and "ac=1" in hit[0]["url"], res["findings"]
+
+
+def test_structured_values_and_pollution_urls_round_trip():
+    from xpars import domtaint
+    enc, obj = domtaint.decode_structured("eyJhZCI6IkF5c2UiLCJhZGltIjoyfQ==")
+    assert enc == "b64" and obj == {"ad": "Ayse", "adim": 2}
+    assert domtaint.leaf_paths(obj) == [("ad",)]
+    u = domtaint.struct_url("http://h/x?state=eyJhZCI6IkF5c2UiLCJhZGltIjoyfQ==&k=1", "state",
+                            enc, obj, {("ad",): "<P>"})
+    back = domtaint.struct_params(u)["state"][1]
+    assert back == {"ad": "<P>", "adim": 2} and "k=1" in u
+    assert domtaint.decode_structured("merhaba") is None
+    assert domtaint.decode_structured("12345678") is None
+    assert domtaint.decode_structured('{"n":3}') is None
+    name = domtaint.struct_name("ayar", ("liste", 0, "ad"))
+    assert domtaint.struct_split(name) == ("ayar", ("liste", 0, "ad"))
+    pu = domtaint.pp_url("http://h/x?a=1", {"alt": "<P>"})
+    assert "a=1&__proto__[alt]=%3CP%3E" in pu and "constructor[prototype][alt]=" in pu
+    assert domtaint.mine_handler_hosts("if(e.origin.indexOf('//odeme.ornek')===-1)return;") \
+        == ["odeme.ornek"]
+    names, fixed = domtaint.mine_param_values("new URLSearchParams({ac: '1', no: n})")
+    assert names == ["ac", "no"] and fixed == {"ac": "1"}
+
+
+def test_pages_with_new_inline_code_are_traced_past_the_page_limit():
+    pages = [{"url": "http://h.example/p%d" % i, "sig": "s%d" % i, "lead": 0} for i in range(30)]
+    same = [{"url": "http://h.example/q%d" % i, "sig": "s0", "lead": 0} for i in range(30)]
+    got = confirm._pick_pages(pages + same, 4)
+    urls = [g["url"] for g in got]
+    assert len([u for u in urls if "/p" in u]) == 4 + 4 * confirm.NEW_CODE_PAGES
+    assert len([u for u in urls if "/q" in u]) == 0
