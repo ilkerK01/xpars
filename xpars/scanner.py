@@ -1764,10 +1764,12 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
     if (reflected or (mode == "normal" and pr.get("reachable"))) \
             and not all(cm.get(c) for c in "<\"'"):
         specs += transport.char_specs(pr.get("ctfull") or "", pr.get("body") or "")
-    if mode == "waf" or pr.get("waf_split") or (
-            (reflected or (mode == "normal" and pr.get("reachable"))) and not cm.get("<")):
+    walled = mode == "waf" or bool(pr.get("waf_split")) \
+        or bool(drops is not None and drops.get("blk", 0))
+    if walled or ((reflected or (mode == "normal" and pr.get("reachable")))
+                  and not cm.get("<")):
         pads = transport.pad_specs(post=(method != "GET"))
-        specs = (pads + specs) if (mode == "waf" or pr.get("waf_split")) else (specs + pads)
+        specs = (pads + specs) if walled else (specs + pads)
     if form:
         specs = transport.form_specs(specs)
     fallback = None

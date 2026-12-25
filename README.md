@@ -165,8 +165,9 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
   (for servers that normalise after filtering), and on GBK/Big5/Shift_JIS pages with a
   lead byte in front of the quote. A value that must keep its original content (a URL
   the server validates) gets the payload appended or prepended. A filter that reads only
-  the start of the value is tried with 700 characters of padding. Eight extra probes per
-  parameter at most; the finding says which form worked. POST form fields get the same
+  the start of the value is tried with 1100 and then 4200 characters of padding (8300 as
+  well on POST), also when the probe passes and only real payloads are blocked. Eight
+  extra probes per parameter at most; the finding says which form worked. POST form fields get the same
   pass (base64, JSON field, extra encoding, full-width, padding, kept value); the
   reproduction line and the browser confirmation send the field in that form.
 - **Matrix parameters.** `;name=value` pairs in a path segment are injection points.

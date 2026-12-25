@@ -11,7 +11,7 @@ WIDE = {"<": "\uff1c", ">": "\uff1e", '"': "\uff02", "'": "\uff07",
 MB_CHARSETS = ("gbk", "gb2312", "gb18030", "big5", "shift_jis", "shift-jis", "sjis",
                "euc-kr", "euc-jp")
 MB_LEAD = "%bf"
-PAD_SIZES = (700, 4200)
+PAD_SIZES = (1100, 4200, 8300)
 URL_DEPTHS = (1, 2)
 KEEP_SEP = "//"
 _B64_RE = re.compile(r"[A-Za-z0-9+/_\-]{4,}={0,2}")
@@ -175,7 +175,7 @@ def char_specs(content_type="", body=""):
 
 
 def pad_specs(post=False):
-    return [{"k": "pad", "n": n} for n in (PAD_SIZES if post else PAD_SIZES[:1])]
+    return [{"k": "pad", "n": n} for n in (PAD_SIZES if post else PAD_SIZES[:2])]
 
 
 def wrap(spec, payload):

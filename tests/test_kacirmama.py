@@ -371,6 +371,19 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/wafw", "/wafwsafe"):
+            import re as _re
+            v = (qs.get("metin") or [""])[0]
+            seen = v[:1024] if path == "/wafw" else v
+            bad = _re.search(r"<[a-z/!?%]|&#|\\\\u|%3c", seen, _re.I)
+            raw = (b"<html><body><h1>engellendi</h1></body></html>" if bad else
+                   ("<html><body><h1>Forum</h1><p>%s</p></body></html>" % v).encode())
+            self.send_response(403 if bad else 200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -767,3 +780,17 @@ def test_fetch_json_keeps_the_original_shape_and_adds_script_property_names():
     assert body["a"] == "P" and body["n"] == 3 and body["l"] == [{"t": "P"}]
     assert body["govde"] == "P" and body["html"] == "P"
     assert json.loads(domtaint.fetch_json(None, [], "P"))["message"] == "P"
+
+
+@NEEDS_PW
+def test_filter_that_reads_only_the_first_kilobyte_is_passed_with_padding(psrv, tmp_path):
+    from xpars import adapt, scanner
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
+    scanner._WAF_T.clear()
+    scanner._SCOUT_POOLS.clear()
+    finds = _scan_pair(psrv, tmp_path, ["/wafw?metin=selam", "/wafwsafe?metin=selam"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/wafw?" in f["url"] and (f.get("transport") or {}).get("k") == "pad"
+               and (f.get("transport") or {}).get("n", 0) > 1024 for f in ok), finds
+    assert not any("/wafwsafe" in f["url"] for f in ok), ok
