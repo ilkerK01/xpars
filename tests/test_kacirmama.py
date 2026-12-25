@@ -398,6 +398,19 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/spl", "/splsafe"):
+            ad = (qs.get("ad") or [""])[0][:15]
+            soyad = (qs.get("soyad") or [""])[0][:15]
+            if path == "/splsafe":
+                ad, soyad = _h.escape(ad, quote=True), _h.escape(soyad, quote=True)
+            raw = ("<html><body><h1>Isimlik</h1><p>Sayin %s %s</p></body></html>"
+                   % (ad, soyad)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -817,3 +830,13 @@ def test_script_double_escape_turns_a_later_reflection_into_script(psrv, tmp_pat
     assert any("/dbl?" in f["url"] and (f.get("verified_payload") or "").startswith(
         "<!--<script>") and "cift kacis" in (f.get("note") or "") for f in ok), finds
     assert not any("/dblsafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_payload_split_over_two_truncated_parameters_is_found(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/spl?ad=selin&soyad=yurt", "/splsafe?ad=selin&soyad=yurt"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/spl?" in f["url"] and f.get("companion") and len(f["verified_payload"]) <= 15
+               for f in ok), finds
+    assert not any("/splsafe" in f["url"] and (f.get("verified") or f.get("companion"))
+                   for f in finds), finds
