@@ -1305,6 +1305,30 @@ SCRIPT_URL_SINKS = ("src", "setAttribute:src", "setAttribute:href", "import")
 FETCH_SINKS = ("fetch", "xhr.open")
 
 
+FETCH_KEYS = ("html", "content", "body", "message", "text", "title", "data", "result",
+              "description", "name", "value", "error", "msg")
+
+
+def _fill_strings(v, value, depth=0):
+    if depth > 6:
+        return value
+    if isinstance(v, dict):
+        return {k: _fill_strings(x, value, depth + 1) for k, x in list(v.items())[:60]}
+    if isinstance(v, list):
+        return [_fill_strings(x, value, depth + 1) for x in v[:5]] or [value]
+    if isinstance(v, str) or v is None:
+        return value
+    return v
+
+
+def fetch_json(orig, props, value):
+    obj = _fill_strings(orig, value) if isinstance(orig, (dict, list)) and orig else {}
+    if isinstance(obj, dict):
+        for k in list(props or [])[:30] + list(FETCH_KEYS):
+            obj.setdefault(k, value)
+    return json.dumps(obj)
+
+
 def attacker_page(target):
     return ("<!doctype html><html><head><meta name=referrer content=unsafe-url></head>"
             "<body><script>location.href=%s;</script></body></html>" % json.dumps(target))
@@ -1497,6 +1521,11 @@ def hits_from(plan, recs, nav_urls, errors, target):
     hits = []
     seen = set()
     placed = {}
+    try:
+        tp = urlsplit(target)
+        origin = "%s://%s" % (tp.scheme, tp.netloc)
+    except ValueError:
+        origin = "\x00"
     for r in recs:
         sink = r.get("sink") or ""
         val = r.get("val") or ""
@@ -1515,7 +1544,10 @@ def hits_from(plan, recs, nav_urls, errors, target):
                                  "whole": True})
             if r.get("lead", 1) != 0:
                 pre = val[:found[0][0]]
-                if sink in SCRIPT_URL_SINKS and pre.endswith("/") and TRAV_PREFIX_RE.match(pre):
+                if pre.startswith(origin + "/"):
+                    pre = pre[len(origin):]
+                if (sink in SCRIPT_URL_SINKS or sink in FETCH_SINKS) and pre.endswith("/") \
+                        and TRAV_PREFIX_RE.match(pre):
                     k = (sink, found[0][2])
                     if k not in seen:
                         seen.add(k)

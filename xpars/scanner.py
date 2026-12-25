@@ -786,6 +786,10 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
     if method == "GET" and pr.get("refs") and "javascript" in (
             pr.get("ctfull") or pr.get("ctype") or "").lower():
         transport.note_js_gadget(url, param, pr.get("char_map"))
+    elif method == "GET" and pr.get("refs") and "json" in (
+            pr.get("ctfull") or pr.get("ctype") or "").lower() \
+            and (pr.get("char_map") or {}).get("<"):
+        transport.note_json_gadget(url, param)
     if pr["mode"] == "normal":
         if not (pr["confirmed_any"] or working or (recall and pr["refs"])):
             _log_param(pr, method, url, param,

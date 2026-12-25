@@ -332,6 +332,45 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/api/oz", "/api/ktp/1", "/api/onr"):
+            if path == "/api/oz":
+                obj = {"baslik": "Bu hafta", "govde": "<b>412</b> kitap"}
+            elif path == "/api/ktp/1":
+                obj = {"baslik": "Kitap", "aciklama": "<em>roman</em>"}
+            else:
+                obj = {"baslik": "Oneriler",
+                       "aciklama": (qs.get("q") or [""])[0] + " icin oneriler"}
+            raw = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ("/pnl", "/pnlsafe", "/ktp", "/ktpsafe"):
+            if path == "/pnl":
+                js = ("var v=new URLSearchParams(location.search).get('veri')||'/api/oz';"
+                      "fetch(v).then(function(c){return c.json()}).then(function(d){"
+                      "document.getElementById('p').innerHTML='<h2>'+d.baslik+'</h2>'+d.govde})")
+            elif path == "/pnlsafe":
+                js = ("var v=new URLSearchParams(location.search).get('veri');"
+                      "v={'/api/oz':'/api/oz'}[v]||'/api/oz';"
+                      "fetch(v).then(function(c){return c.json()}).then(function(d){"
+                      "document.getElementById('p').innerHTML='<h2>'+d.baslik+'</h2>'+d.govde})")
+            else:
+                wrap = "encodeURIComponent(id)" if path == "/ktpsafe" else "id"
+                js = ("var id=new URLSearchParams(location.search).get('id')||'1';"
+                      "fetch('/api/ktp/'+%s).then(function(c){return c.json()}).then("
+                      "function(k){document.getElementById('p').innerHTML=k.aciklama})" % wrap)
+            raw = ("<html><body><h1>Pano</h1><div id=p></div><script>%s</script>"
+                   "</body></html>" % js).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -689,3 +728,42 @@ def test_attribute_injection_into_a_head_element_is_confirmed_by_access_key(psrv
                and f.get("trigger") == "interaction" and "erisim tusu" in (f.get("note") or "")
                for f in ok), finds
     assert not any("/accsafe" in f["url"] for f in finds), finds
+
+
+def _dom_pair(psrv, tmp_path, lines):
+    from xpars import cli
+    out = str(tmp_path / "o.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text("".join(psrv + x + "\n" for x in lines), encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    return json.loads(open(out, encoding="utf-8").read()).get("dom") or []
+
+
+@NEEDS_PW
+def test_fetch_target_from_the_url_gets_a_json_shaped_attacker_response(psrv, tmp_path):
+    dom = _dom_pair(psrv, tmp_path, ["/pnl?veri=%2Fapi%2Foz", "/pnlsafe?veri=%2Fapi%2Foz"])
+    ok = [d for d in dom if d.get("verified")]
+    assert any("/pnl?" in d["url"] and "fetch" in (d.get("sinks") or [])
+               and "JSON" in (d.get("note") or "") for d in ok), dom
+    assert not any("/pnlsafe" in d["url"] for d in ok), ok
+
+
+@NEEDS_PW
+def test_fetch_path_traversal_reaches_a_same_origin_json_reflector(psrv, tmp_path):
+    from xpars import transport
+    transport.JSON_GADGETS.clear()
+    dom = _dom_pair(psrv, tmp_path, ["/api/onr?q=roman", "/ktp?id=1", "/ktpsafe?id=1"])
+    ok = [d for d in dom if d.get("verified")]
+    assert any("/ktp?" in d["url"] and "..%2F" in (d.get("poc") or "")
+               and "onr" in (d.get("poc") or "") for d in ok), dom
+    assert not any("/ktpsafe" in d["url"] for d in ok), ok
+
+
+def test_fetch_json_keeps_the_original_shape_and_adds_script_property_names():
+    from xpars import domtaint
+    body = json.loads(domtaint.fetch_json({"a": "x", "n": 3, "l": [{"t": "y"}]}, ["govde"], "P"))
+    assert body["a"] == "P" and body["n"] == 3 and body["l"] == [{"t": "P"}]
+    assert body["govde"] == "P" and body["html"] == "P"
+    assert json.loads(domtaint.fetch_json(None, [], "P"))["message"] == "P"

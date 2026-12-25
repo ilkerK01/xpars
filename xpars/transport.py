@@ -110,6 +110,27 @@ def js_gadgets(host):
     return list(JS_GADGETS.get((host or "").lower()) or [])
 
 
+JSON_GADGETS = {}
+
+
+def note_json_gadget(url, name):
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return
+    host = parts.netloc.lower()
+    if not host or (host not in JSON_GADGETS and len(JSON_GADGETS) >= JS_GADGET_HOSTS):
+        return
+    lst = JSON_GADGETS.setdefault(host, [])
+    item = (parts.path or "/", name)
+    if len(lst) < JS_GADGET_PER_HOST and item not in lst:
+        lst.append(item)
+
+
+def json_gadgets(host):
+    return list(JSON_GADGETS.get((host or "").lower()) or [])
+
+
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]{2,}")
 _CALL_NAMES = ("alert", "confirm", "prompt")
 
