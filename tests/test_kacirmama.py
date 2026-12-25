@@ -332,6 +332,18 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/acc", "/accsafe"):
+            dil = (qs.get("dil") or [""])[0]
+            dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
+                dil.replace("<", "&lt;").replace(">", "&gt;")
+            raw = ('<html><head><link rel="canonical" href="http://ornek.test/sayfa?dil=%s">'
+                   '</head><body><h1>Sayfa</h1><p>icerik</p></body></html>' % dil).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/san", "/sansvg", "/sansafe"):
             tags = ("b", "i", "p", "svg", "a", "animate", "text", "rect")
             if path != "/sansvg":
@@ -667,3 +679,13 @@ def test_sanitizer_parse_difference_and_animated_link_are_found(psrv, tmp_path):
     assert any("/sansvg?" in f["url"] and "<animate" in (f.get("verified_payload") or "")
                and f.get("trigger") == "interaction" for f in ok), finds
     assert not any("/sansafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_attribute_injection_into_a_head_element_is_confirmed_by_access_key(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/acc?dil=tr", "/accsafe?dil=tr"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/acc?" in f["url"] and "accesskey=" in (f.get("verified_payload") or "")
+               and f.get("trigger") == "interaction" and "erisim tusu" in (f.get("note") or "")
+               for f in ok), finds
+    assert not any("/accsafe" in f["url"] for f in finds), finds
