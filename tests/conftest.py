@@ -11,6 +11,16 @@ import pytest
 os.environ["XPARS_NO_RUNLOG"] = "1"
 
 
+@pytest.fixture(autouse=True)
+def _fresh_host_memory():
+    from xpars import adapt, scanner
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
+    scanner._WAF_T.clear()
+    scanner._SCOUT_POOLS.clear()
+    yield
+
+
 class VulnHandler(BaseHTTPRequestHandler):
     GUEST = []
 

@@ -858,13 +858,7 @@ def test_filter_that_reads_only_the_first_kilobyte_is_passed_with_padding(psrv, 
     scanner._WAF_CUTS.clear()
     scanner._WAF_T.clear()
     scanner._SCOUT_POOLS.clear()
-    try:
-        finds = _scan_pair(psrv, tmp_path, ["/wafw?metin=selam", "/wafwsafe?metin=selam"])
-    finally:
-        adapt.reset()
-        scanner._WAF_CUTS.clear()
-        scanner._WAF_T.clear()
-        scanner._SCOUT_POOLS.clear()
+    finds = _scan_pair(psrv, tmp_path, ["/wafw?metin=selam", "/wafwsafe?metin=selam"])
     ok = [f for f in finds if f.get("verified")]
     assert any("/wafw?" in f["url"] and (f.get("transport") or {}).get("k") == "pad"
                and (f.get("transport") or {}).get("n", 0) > 1024 for f in ok), finds
