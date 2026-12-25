@@ -163,7 +163,9 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
   the payload in that form, field by field. If `<`, `"` or `'` do not come back raw the
   payload is also tried percent-encoded one and two more times, in full-width Unicode
   (for servers that normalise after filtering), and on GBK/Big5/Shift_JIS pages with a
-  lead byte in front of the quote. A value that must keep its original content (a URL
+  lead byte in front of the quote. On ISO-2022-JP pages, and on pages that take their
+  charset from a parameter that accepts `iso-2022-jp`, `ESC ( J` is put in front of the
+  payload so the escaping backslash is decoded as a yen sign. A value that must keep its original content (a URL
   the server validates) gets the payload appended or prepended. A filter that reads only
   the start of the value is tried with 1100 and then 4200 characters of padding (8300 as
   well on POST), also when the probe passes and only real payloads are blocked. Eight

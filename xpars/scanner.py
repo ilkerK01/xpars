@@ -1812,6 +1812,25 @@ def _tag_finding(url, param, mk, tm, method="GET"):
     return f
 
 
+class _Recoded:
+    def __init__(self, resp, codec):
+        self._resp = resp
+        try:
+            self.text = resp.content.decode(codec, "replace")
+        except Exception:
+            self.text = resp.text
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+
+def _recode(send, codec):
+    def inner(p):
+        r = send(p)
+        return r if r is None else _Recoded(r, codec)
+    return inner
+
+
 def _weak(f):
     return f is None or not f.get("working_payloads") \
         or f.get("context") in NON_EXECUTABLE_CONTEXTS
@@ -1860,6 +1879,8 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
                     return client.get(transport.target(url, name, p, _s))
                 except Exception:
                     return None
+        if spec["k"] == "jis":
+            tsend = _recode(tsend, "iso2022_jp")
         tsend = _drop_guard(tsend, drops)
         if drops is not None and blk0 >= TRANSPORT_GATE:
             gate = tsend(mk2 + WAF_GATE)
@@ -1869,7 +1890,7 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
                                 orig_blocked=orig_blocked)
         if pr2 is None or pr2.get("mode") == "dead":
             continue
-        if reflected and spec["k"] in ("url", "wide", "mb"):
+        if reflected and spec["k"] in ("url", "wide", "mb", "jis"):
             cm2 = pr2.get("char_map") or {}
             if not any(cm2.get(c) and not cm.get(c) for c in "<>\"'"):
                 continue
@@ -1985,7 +2006,8 @@ def _note_side(side, name, mk, r):
         fresh = name not in side["seen"]
         if mk in ct:
             if fresh:
-                side["ctgate"].append(name)
+                side["csgate" if re.search(r"charset\s*=[^;]*" + re.escape(mk), ct, re.I)
+                     else "ctgate"].append(name)
         elif side.get("ctype") is None:
             side["ctype"] = ct
         if not fresh:
@@ -2024,6 +2046,10 @@ def _unmask_pass(client, url, side, findings, payloads_list, evade, orig_blocked
         rest = [x for x in names if x != g]
         if new and new != v and rest:
             alts.append((params.set_param(url, g, new), rest, "ctype", g))
+        if rest and v not in transport.JIS_CHARSETS and (
+                g in side["csgate"] or (v and v == transport.charset_of(ct))):
+            alts.append((params.set_param(url, g, transport.JIS_CHARSETS[0]), rest,
+                         "charset", g))
     out = []
     for alt, rest, kind, gate in alts[:UNMASK_MAX]:
         if _STOP.is_set():
@@ -2039,14 +2065,21 @@ def _unmask_pass(client, url, side, findings, payloads_list, evade, orig_blocked
                 continue
         elif "html" not in (r.headers.get("Content-Type") or "").lower():
             continue
+        if kind == "charset" and transport.charset_of(
+                r.headers.get("Content-Type") or "") not in transport.JIS_CHARSETS:
+            continue
         fs, _ = scan_url(client, alt, payloads_list, None, evade, False,
                          orig_blocked=orig_blocked, only=rest)
+        if kind == "charset":
+            fs = [f for f in fs if (f.get("transport") or {}).get("k") == "jis"]
         for f in fs:
             f["unmasked"] = {"kind": kind, "param": gate}
             add = ("yonlendirme govdesi: %s bos birakilinca Location bos kaliyor, tarayici "
                    "yonlenmeyip govdeyi isliyor" % gate) if kind == "redirect" else (
                 "yanit turu %s parametresinden aliniyor; deger html yapilinca yansima "
-                "HTML olarak isleniyor" % gate)
+                "HTML olarak isleniyor" % gate) if kind == "ctype" else (
+                "karakter kumesi %s parametresinden aliniyor; iso-2022-jp yapilinca "
+                "sayfa o kumeyle cozuluyor" % gate)
             f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + add
         out.extend(fs)
     return out
@@ -2059,7 +2092,7 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
     blind_sent = []
     pair_cands = []
     split_cands = []
-    side = {"seen": set(), "hdr": [], "hop": {}, "ctype": None, "ctgate": []}
+    side = {"seen": set(), "hdr": [], "hop": {}, "ctype": None, "ctgate": [], "csgate": []}
     for name in params.injectable(url):
         if only is not None and name not in only:
             continue
@@ -2162,8 +2195,11 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
         if HEADER_CRLF and crlf_quick:
             for n in side["hdr"][:HEADER_CRLF_PARAMS]:
                 findings.extend(crlf_mod.scan_crlf(client, url, only=(n,), quick=True))
-        if UNMASK and (side["hop"] or side["ctgate"]
-                       or "html" not in (side.get("ctype") or "html").lower()):
+        cs0 = transport.charset_of(side.get("ctype") or "")
+        if UNMASK and (side["hop"] or side["ctgate"] or side["csgate"]
+                       or "html" not in (side.get("ctype") or "html").lower()
+                       or (cs0 and any(unquote(_orig_value(url, g) or "").strip().lower() == cs0
+                                       for g in params.injectable(url)))):
             findings.extend(_unmask_pass(client, url, side, findings, payloads_list, evade,
                                          orig_blocked))
     if len(pair_cands) >= 2 and not recall:

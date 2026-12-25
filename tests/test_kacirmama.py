@@ -438,6 +438,21 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/jis", "/jissafe"):
+            raw_ad = (parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "",
+                               encoding="latin-1").get("ad") or [""])[0]
+            cs = (qs.get("cs") or ["utf-8"])[0]
+            if path == "/jissafe" and cs.lower() not in ("utf-8", "windows-1254"):
+                cs = "utf-8"
+            js = raw_ad.replace("\\", "\\\\").replace('"', '\\"').replace("<", "\\u003c")
+            raw = ('<html><head><title>Baski</title><script>var baski = "%s";</script></head>'
+                   '<body><h1>Baski</h1></body></html>' % js).encode("latin-1", "replace")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=%s" % cs)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -895,3 +910,22 @@ def test_message_origins_cover_plain_http_and_keep_the_secure_ones_first():
         "http://partner.com.xpars-origin.invalid")
     assert "http://www.example.gov.xpars-origin.invalid" in got
     assert all("xpars" in og for og in got)
+
+
+@NEEDS_PW
+def test_charset_taken_from_a_parameter_is_switched_to_iso_2022_jp(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/jis?ad=ciltli&cs=utf-8", "/jissafe?ad=ciltli&cs=utf-8"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/jis?" in f["url"] and f.get("param") == "ad"
+               and (f.get("transport") or {}).get("k") == "jis"
+               and (f.get("unmasked") or {}).get("param") == "cs" for f in ok), finds
+    assert not any("/jissafe" in f["url"] for f in ok), ok
+
+
+def test_iso_2022_jp_form_is_offered_only_on_pages_decoded_that_way():
+    from xpars import transport
+    assert {"k": "jis"} in transport.char_specs("text/html; charset=ISO-2022-JP", "")
+    assert {"k": "jis"} in transport.char_specs("text/html", '<meta charset="iso-2022-jp">')
+    assert {"k": "jis"} not in transport.char_specs("text/html; charset=utf-8", "")
+    assert {"k": "jis"} not in transport.char_specs("text/html", "<html>")
+    assert transport.wrap({"k": "jis"}, '";x//') == ("%1b(J%22%3Bx%2F%2F", True)

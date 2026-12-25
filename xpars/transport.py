@@ -11,6 +11,8 @@ WIDE = {"<": "\uff1c", ">": "\uff1e", '"': "\uff02", "'": "\uff07",
 MB_CHARSETS = ("gbk", "gb2312", "gb18030", "big5", "shift_jis", "shift-jis", "sjis",
                "euc-kr", "euc-jp")
 MB_LEAD = "%bf"
+JIS_CHARSETS = ("iso-2022-jp", "csiso2022jp")
+JIS_SHIFT = "%1b(J"
 PAD_SIZES = (1100, 4200, 8300)
 URL_DEPTHS = (1, 2)
 KEEP_SEP = "//"
@@ -169,8 +171,11 @@ def format_specs(value, status):
 def char_specs(content_type="", body=""):
     out = [{"k": "url", "n": n} for n in URL_DEPTHS]
     out.append({"k": "wide"})
-    if charset_of(content_type, body) in MB_CHARSETS:
+    cs = charset_of(content_type, body)
+    if cs in MB_CHARSETS:
         out.append({"k": "mb", "lead": MB_LEAD})
+    if cs in JIS_CHARSETS:
+        out.insert(0, {"k": "jis"})
     return out
 
 
@@ -204,6 +209,8 @@ def wrap(spec, payload):
         lead = spec.get("lead") or MB_LEAD
         q = quote(payload, safe="")
         return q.replace("%22", lead + "%22").replace("%27", lead + "%27"), True
+    if k == "jis":
+        return JIS_SHIFT + quote(payload, safe=""), True
     if k == "crlf":
         sep = spec.get("sep") or "%0d%0a"
         head = quote(spec.get("pre") or "", safe="")
@@ -260,6 +267,10 @@ def label(spec):
     if k == "mb":
         return ("tirnaktan once %s bayti gonderilir; cok baytli karakter kumesi kacis "
                 "icin eklenen ters boluyu yutuyor" % (spec.get("lead") or MB_LEAD))
+    if k == "jis":
+        return ("sayfa ISO-2022-JP ile cozuluyor; yukun onune ESC ( J (%1b(J) konunca "
+                "tarayici JIS X 0201 Roman kumesine gecer, kacis icin eklenen ters bolu "
+                "yen isaretine donusur ve tirnak acikta kalir")
     if k == "crlf":
         return ("deger yanit basligina giriyor; %s ile baslik bitirilir, Content-Type "
                 "text/html yapilir ve govdeye yuk yazilir" % (spec.get("sep") or "%0d%0a"))
