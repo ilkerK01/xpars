@@ -295,6 +295,19 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/jsu", "/jsusafe"):
+            kod = (qs.get("kod") or [""])[0]
+            if path == "/jsusafe":
+                kod = kod.replace("%", "%25")
+            kod = _h.escape(kod.replace("\\", "\\\\").replace("'", "\\'"), quote=True)
+            raw = ('<html><body><a id="ac" href="javascript:ac(\'%s\')">Ac</a>'
+                   '<script>function ac(x){}</script></body></html>' % kod).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/w.js", "/wsafe.js"):
             val = key if path == "/w.js" else json.dumps(key)[1:-1].replace("<", "\\x3c")
             raw = ('var anahtar = "%s";document.getElementById("w").textContent = anahtar;'
@@ -402,3 +415,19 @@ def test_feedback_ignores_the_empty_stack_file_of_a_run_that_did_not_stall(tmp_p
     assert sum(c.stacks.values()) == 0
     c.feed(str(bad))
     assert c.stacks[("k1", "dokum bos")] == 1
+
+
+@NEEDS_PW
+def test_percent_encoded_quote_inside_a_javascript_url_is_found(psrv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "j.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text(psrv + "/jsu?kod=B7\n" + psrv + "/jsusafe?kod=B7\n", encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    data = json.loads(open(out, encoding="utf-8").read())
+    ok = [f for f in data.get("findings") or [] if f.get("verified")]
+    assert any("/jsu?" in f["url"] and f.get("how", "").startswith("browser-execution")
+               and "%27" in (f.get("verified_payload") or "") for f in ok), data.get("findings")
+    assert not any("/jsusafe" in f["url"] for f in data.get("findings") or []), data["findings"]
