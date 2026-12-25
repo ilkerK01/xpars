@@ -295,6 +295,19 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/olc", "/olcsafe"):
+            ad = (qs.get("ad") or [""])[0]
+            if path == "/olcsafe":
+                ad = ad.replace("\\", "\\\\")
+            ad = ad.replace("'", "\\'").replace("<", "\\x3c")
+            raw = ("<html><body><p>olcum</p><script>window.olcum = window.olcum || [];\n"
+                   "olcum.push(['olay', '%s']);\n</script></body></html>" % ad).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/jsu", "/jsusafe"):
             kod = (qs.get("kod") or [""])[0]
             if path == "/jsusafe":
@@ -431,3 +444,30 @@ def test_percent_encoded_quote_inside_a_javascript_url_is_found(psrv, tmp_path):
     assert any("/jsu?" in f["url"] and f.get("how", "").startswith("browser-execution")
                and "%27" in (f.get("verified_payload") or "") for f in ok), data.get("findings")
     assert not any("/jsusafe" in f["url"] for f in data.get("findings") or []), data["findings"]
+
+
+@NEEDS_PW
+def test_script_string_breakout_closes_the_open_brackets(psrv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "o.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text(psrv + "/olc?ad=senlik\n" + psrv + "/olcsafe?ad=senlik\n",
+                    encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    data = json.loads(open(out, encoding="utf-8").read())
+    ok = [f for f in data.get("findings") or [] if f.get("verified")]
+    assert any("/olc?" in f["url"] and "])" in (f.get("verified_payload") or "")
+               for f in ok), data.get("findings")
+    assert not any("/olcsafe" in f["url"] for f in ok), ok
+
+
+def test_js_scan_tracks_brackets_outside_strings_and_comments():
+    from xpars import scanner
+    stack, q, esc = scanner._js_scan("a.push(['x', {k: \"(\"}, // )\n f(1), 'y")
+    assert stack == ["(", "["] and q == "'" and esc is False
+    stack, q, esc = scanner._js_scan("init({ad: '")
+    assert stack == ["(", "{"] and q == "'"
+    assert scanner._js_scan("x = '\\\\")[1:] == ("'", False)
+    assert scanner._js_scan("x = '\\")[1:] == ("'", True)

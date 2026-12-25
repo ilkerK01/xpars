@@ -780,6 +780,9 @@ def _build_finding(pr, method, url, param, mk, payloads_list, send, client, evad
                 pstats["silent_filter"] = True
     else:
         working, blocked = [], 0
+    if working and pr["mode"] == "normal" and not recall \
+            and "script" in (pr.get("contexts") or ()):
+        working = _script_closers(send, pr, working) + list(working)
     if method == "GET" and pr.get("refs") and "javascript" in (
             pr.get("ctfull") or pr.get("ctype") or "").lower():
         transport.note_js_gadget(url, param, pr.get("char_map"))
@@ -1390,22 +1393,118 @@ def _jsuri_values(body):
     return out
 
 
-def _js_quote_state(code):
+JS_PAIRS = {")": "(", "]": "[", "}": "{"}
+JS_CLOSE = {"(": ")", "[": "]", "{": "}"}
+
+
+def _js_scan(code):
+    stack = []
     q = None
     esc = False
-    for ch in code:
-        if esc:
-            esc = False
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if q is not None:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = None
+            i += 1
             continue
-        if ch == "\\":
-            esc = True
+        if ch in "'\"`":
+            q = ch
+        elif ch == "/" and code[i + 1:i + 2] == "/":
+            j = code.find("\n", i)
+            if j < 0:
+                break
+            i = j
             continue
-        if q is None:
-            if ch in "'\"`":
-                q = ch
-        elif ch == q:
-            q = None
+        elif ch == "/" and code[i + 1:i + 2] == "*":
+            j = code.find("*/", i + 2)
+            if j < 0:
+                break
+            i = j + 2
+            continue
+        elif ch in "([{":
+            stack.append(ch)
+        elif ch in ")]}":
+            if stack and stack[-1] == JS_PAIRS[ch]:
+                stack.pop()
+        i += 1
+    return stack, q, esc
+
+
+def _js_quote_state(code):
+    _, q, esc = _js_scan(code)
     return q, esc
+
+
+SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>(.*?)</script", re.I | re.S)
+CLOSER_TAIL = ";alert(1)//"
+CLOSER_MAX = 4
+
+
+def _script_closers(send, pr, working):
+    mk = pr.get("marker")
+    body = pr.get("body") or ""
+    if not mk or mk not in body:
+        return []
+    forms = []
+    quotes = []
+    for m in SCRIPT_BLOCK_RE.finditer(body):
+        block = m.group(1)
+        i = block.find(mk)
+        if i < 0:
+            continue
+        stack, q, _ = _js_scan(block[:i])
+        if q is None or not stack:
+            continue
+        run = []
+        for b in reversed(stack):
+            if b == "{":
+                break
+            run.append(JS_CLOSE[b])
+        full = [JS_CLOSE[b] for b in reversed(stack)]
+        for c in ("".join(run), "".join(full)):
+            if c and (q, c) not in forms:
+                forms.append((q, c))
+        if q not in quotes:
+            quotes.append(q)
+    if not forms:
+        return []
+    breaks = []
+    for p in working:
+        for q in quotes:
+            i = p.find(q)
+            if i < 0 or i > 2:
+                continue
+            b = (q, p[:i + 1])
+            if b not in breaks:
+                breaks.append(b)
+    out = []
+    sent = 0
+    for q, brk in breaks[:2]:
+        for fq, closer in forms:
+            if fq != q or sent >= CLOSER_MAX:
+                continue
+            v = brk + closer + CLOSER_TAIL
+            if v in working or v in out:
+                continue
+            sent += 1
+            r = send(v)
+            if r is None or _is_block(r):
+                continue
+            try:
+                txt = r.text or ""
+            except Exception:
+                continue
+            if any(q + closer + CLOSER_TAIL in b.group(1)
+                   for b in SCRIPT_BLOCK_RE.finditer(txt)):
+                out.append(v)
+    return out
 
 
 def _jsuri_mode(send, mk, pr):
