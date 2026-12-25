@@ -84,7 +84,8 @@ def evaluate(context, hdr_name, cookie_name, marker, resp_headers, body):
             return "header injected: " + hdr_name
         return None
     if cookie_name is not None:
-        if re.search(r"(?:^|,)\s*" + re.escape(cookie_name.lower()) + "=",
+        ck = re.escape(cookie_name.lower())
+        if re.search(r"(?:^|,)\s*(?:%s=|[^=;,\s]+=%s(?:[;,\s]|$))" % (ck, ck),
                      hl.get("set-cookie", "")):
             return "set-cookie injected: " + cookie_name
         return None

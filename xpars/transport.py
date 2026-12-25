@@ -179,8 +179,9 @@ def char_specs(content_type="", body=""):
     return out
 
 
-def pad_specs(post=False):
-    return [{"k": "pad", "n": n} for n in (PAD_SIZES if post else PAD_SIZES[:2])]
+def pad_specs(post=False, walled=False):
+    top = (2 if post else 1) + (1 if walled else 0)
+    return [{"k": "pad", "n": n} for n in PAD_SIZES[:top]]
 
 
 def wrap(spec, payload):

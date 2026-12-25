@@ -1859,7 +1859,7 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
         or bool(drops is not None and drops.get("blk", 0))
     if walled or ((reflected or (mode == "normal" and pr.get("reachable")))
                   and not cm.get("<")):
-        pads = transport.pad_specs(post=(method != "GET"))
+        pads = transport.pad_specs(post=(method != "GET"), walled=walled)
         specs = (pads + specs) if walled else (specs + pads)
     if form:
         specs = transport.form_specs(specs)

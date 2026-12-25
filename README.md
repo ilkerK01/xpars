@@ -167,8 +167,9 @@ discover targets ─▶ probe reflection ─▶ classify context ─▶ pick pay
   charset from a parameter that accepts `iso-2022-jp`, `ESC ( J` is put in front of the
   payload so the escaping backslash is decoded as a yen sign. A value that must keep its original content (a URL
   the server validates) gets the payload appended or prepended. A filter that reads only
-  the start of the value is tried with 1100 and then 4200 characters of padding (8300 as
-  well on POST), also when the probe passes and only real payloads are blocked. Eight
+  the start of the value is tried with 1100 characters of padding (4200 as well on
+  POST), and with one size more (4200, on POST 8300) when requests were blocked, also
+  when the probe passes and only real payloads are blocked. Eight
   extra probes per parameter at most; the finding says which form worked. POST form fields get the same
   pass (base64, JSON field, extra encoding, full-width, padding, kept value); the
   reproduction line and the browser confirmation send the field in that form.
