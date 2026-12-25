@@ -1615,6 +1615,82 @@ def _field_default(name, values):
     return "1"
 
 
+SUBSCRIPT_RE = re.compile(r"<script\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+                          re.I)
+SUBSCRIPT_MAX = 2
+
+
+class _ScriptBody:
+    def __init__(self, resp, text):
+        self._resp = resp
+        self.text = "<html><body><script>%s</script></body></html>" % text
+        self.status_code = getattr(resp, "status_code", 200)
+        self.headers = {"Content-Type": "text/html; charset=utf-8"}
+
+    def __getattr__(self, name):
+        return getattr(self._resp, name)
+
+
+def _script_srcs(page_url, body, needle):
+    out = []
+    origin = _origin(page_url)
+    for m in SUBSCRIPT_RE.finditer(body or ""):
+        raw = html_mod.unescape(m.group(1) or m.group(2) or m.group(3) or "")
+        if not raw or needle not in unquote(raw):
+            continue
+        full = urljoin(page_url, raw)
+        if _origin(full) != origin or full in out:
+            continue
+        out.append(full)
+    return out
+
+
+def _subscript_pass(client, url, name, send, payloads_list, evade, recall):
+    mk0 = payloads.marker()
+    first = send(mk0)
+    try:
+        srcs = _script_srcs(url, first.text, mk0) if first is not None else []
+    except Exception:
+        srcs = []
+    for src in srcs[:SUBSCRIPT_MAX]:
+        path = urlsplit(src).path
+        mk = payloads.marker()
+
+        def send2(p, _path=path):
+            page = send(p)
+            if page is None:
+                return None
+            try:
+                body = page.text
+            except Exception:
+                return None
+            cands = [u for u in SUBSCRIPT_RE.finditer(body or "")]
+            for m in cands:
+                raw = html_mod.unescape(m.group(1) or m.group(2) or m.group(3) or "")
+                full = urljoin(url, raw)
+                if urlsplit(full).path != _path or _origin(full) != _origin(url):
+                    continue
+                try:
+                    js = client.get(full)
+                except Exception:
+                    return None
+                try:
+                    return _ScriptBody(js, js.text or "")
+                except Exception:
+                    return None
+            return None
+
+        pr = _probe_reflection(send2, mk, recall)
+        f = _build_finding(pr, "GET", url, name, mk, payloads_list, send2, client, evade,
+                           recall)
+        if f is not None:
+            f["via_script"] = src.split("?")[0]
+            f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + \
+                "deger sayfanin yukledigi betik dosyasinda (%s) ham basiliyor" % path
+            return f
+    return None
+
+
 def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False,
              orig_blocked=None, only=None, blocked_out=None, retry=False, hpp=False):
     findings = []
@@ -1675,6 +1751,11 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                 f = _clobber_finding("GET", url, name, mk, cl)
                 _log_param({"mode": "clobber", "status": cl["status"]}, "GET", url, name,
                            "bulgu", f, working=[])
+        if _weak(f) and pr is not None and pr.get("mode") != "dead" \
+                and (pr.get("contexts") or pr.get("reflections")) and not _spent(send):
+            sf = _subscript_pass(client, url, name, send, payloads_list, evade, recall)
+            if sf is not None and (f is None or not _weak(sf)):
+                f = sf
         f = _drop_finding(f, pr, "GET", url, name, mk, send)
         if f is not None:
             findings.append(f)

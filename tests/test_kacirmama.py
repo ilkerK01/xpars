@@ -282,6 +282,29 @@ class P(BaseHTTPRequestHandler):
         from urllib.parse import unquote
         path = unquote(self.path.split("?")[0])
         type(self).hits.append(path)
+        from urllib.parse import parse_qs, quote as _q
+        qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+        key = (qs.get("anahtar") or [""])[0]
+        if path in ("/wsayfa", "/wsayfasafe"):
+            js = "/w.js" if path == "/wsayfa" else "/wsafe.js"
+            raw = ('<html><body><div id=w></div><script src="%s?anahtar=%s"></script>'
+                   '</body></html>' % (js, _q(key, safe=""))).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ("/w.js", "/wsafe.js"):
+            val = key if path == "/w.js" else json.dumps(key)[1:-1].replace("<", "\\x3c")
+            raw = ('var anahtar = "%s";document.getElementById("w").textContent = anahtar;'
+                   % val).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path.startswith("/kullanici/"):
             code, body = 200, "<h1>%s</h1>" % path[len("/kullanici/"):]
         elif path.startswith("/guvenli/"):
@@ -345,3 +368,20 @@ def test_redirect_param_dom_xss_found_and_safe_twins_stay_quiet(wsrv, tmp_path):
     assert "gir" in ok, data.get("dom")
     assert "yonsafe" not in ok and "girsafe" not in ok, ok
     assert WRITES == []
+
+
+@NEEDS_PW
+def test_value_printed_raw_in_loaded_script_file_is_found(psrv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "w.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text(psrv + "/wsayfa?anahtar=k1\n" + psrv + "/wsayfasafe?anahtar=k1\n",
+                    encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    data = json.loads(open(out, encoding="utf-8").read())
+    ok = [f for f in data.get("findings") or [] if f.get("verified")]
+    assert any("/wsayfa?" in f["url"] and f.get("via_script", "").endswith("/w.js")
+               for f in ok), data.get("findings")
+    assert not any("/wsayfasafe" in f["url"] for f in ok), ok
