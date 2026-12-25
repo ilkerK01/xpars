@@ -9,6 +9,8 @@ import traceback
 from collections import Counter
 from urllib.parse import unquote, urlsplit
 
+from . import pulse
+
 ENV_ROOT = "XPARS_RUNS"
 ENV_OFF = "XPARS_NO_RUNLOG"
 LIST_CAP = 60
@@ -288,6 +290,7 @@ class RunLog:
             fh.write(line + "\n")
 
     def event(self, kind, **kw):
+        pulse.beat()
         for k in ("u", "url", "poc"):
             if k in kw:
                 kw[k] = mask_url(kw[k])

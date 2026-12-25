@@ -12,7 +12,7 @@ import time
 import weakref
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
-from . import adapt, domtaint, memguard, params, rcache, runlog, transport
+from . import adapt, domtaint, memguard, params, pulse, rcache, runlog, transport
 
 _MARK_CALL_RE = re.compile(
     r"(?:(?<=%[0-9A-Fa-f][0-9A-Fa-f])|\b)(alert|confirm|prompt)\s*"
@@ -532,6 +532,7 @@ _TRIGGER_JS = r"""
 STORE_SAME_MAX = 3
 MSG_SHAPE_HITS = 3
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
+READ_ONLY = False
 FRAME_PROBE_MS = 1200
 NEW_CODE_PAGES = 5
 _NG_SYMBOLS_JS = r"""
@@ -667,7 +668,7 @@ class Engine:
         if self.storage_state is not None:
             kw["storage_state"] = self.storage_state
         self.ctx = self.browser.new_context(**kw)
-        if self.block_media or self.min_gap or self._rcache is not None:
+        if self.block_media or self.min_gap or self._rcache is not None or READ_ONLY:
             try:
                 self.ctx.route("**/*", self._media_route)
             except Exception:
@@ -716,7 +717,7 @@ class Engine:
                     and not rq.url.startswith("data:"):
                 route.abort()
                 return
-            if self._read_only and rq.method not in READ_METHODS:
+            if (self._read_only or READ_ONLY) and rq.method not in READ_METHODS:
                 self.n_write_blocked += 1
                 route.abort()
                 return
@@ -743,6 +744,23 @@ class Engine:
             except Exception:
                 pass
 
+    def _as_stranger(self, fn):
+        saved = None
+        try:
+            saved = self.ctx.cookies()
+            self.ctx.clear_cookies()
+        except Exception:
+            saved = None
+        try:
+            return fn()
+        finally:
+            if saved:
+                try:
+                    self.ctx.clear_cookies()
+                    self.ctx.add_cookies(saved)
+                except Exception:
+                    pass
+
     def _pace(self):
         if not self.min_gap:
             return
@@ -755,6 +773,7 @@ class Engine:
         self._label = label
         self._crashed = False
         self._tick = time.monotonic()
+        pulse.beat()
 
     def crashed(self, err=None):
         if self._killed:
@@ -802,6 +821,7 @@ class Engine:
     def _new_page(self):
         if self._tick is not None:
             self._tick = time.monotonic()
+        pulse.beat()
         self._sweep_popups()
         self._making = True
         try:
@@ -838,6 +858,8 @@ class Engine:
                         raise
                     ok = False
                     self.n_dead_frames += 1
+                if self._tick is not None:
+                    self._tick = time.monotonic()
                 try:
                     memo[fr] = ok
                 except Exception:
@@ -1057,7 +1079,8 @@ class Engine:
                     pass
             gm = self._gmark
             if gm and self._fired(first, gm):
-                again = self._run(lambda p: p.goto(busted, wait_until="domcontentloaded"))
+                again = self._as_stranger(
+                    lambda: self._run(lambda p: p.goto(busted, wait_until="domcontentloaded")))
                 if self._fired(again, gm):
                     f["stored_after"] = True
                     f["cache_poison"] = busted
@@ -1073,7 +1096,8 @@ class Engine:
                                      timeout=int(self.timeout * 1000), fail_on_status_code=False)
             except Exception:
                 pass
-            second = self._run(lambda p: p.goto(url, wait_until="domcontentloaded"))
+            second = self._as_stranger(
+                lambda: self._run(lambda p: p.goto(url, wait_until="domcontentloaded")))
             if gm and self._fired(second, gm):
                 f["stored_after"] = True
                 return second
@@ -2228,6 +2252,14 @@ class Engine:
             if (n_shape >= MSG_SHAPE_HITS) if shaped else (n_exp >= max_hits):
                 skipped += 1
                 th["sonuc"] = "sinir-asildi"
+                if not h.get("spec"):
+                    out.append({"url": page_url, "how": "dom-runtime-taint",
+                                "sources": [_src_label(src)], "sinks": [h["sink"]],
+                                "snippet": h.get("snippet", "")[:200], "verified": False,
+                                "severity": "medium", "params": list(names or [])[:60],
+                                "untried": True,
+                                "note": "akis goruldu ama sayfa basina deneme siniri doldugu "
+                                        "icin yuk denenmedi; elle bakilmali"})
                 continue
             th["sonuc"] = "tetiklenmedi"
             tried.add(key)
@@ -2448,6 +2480,10 @@ class Engine:
                         d["note"] = "kaynak %s: PoC icin degeri %s uzerinden ver" % (
                             kind, {"name": "window.name", "message": "postMessage",
                                    "cookie": "cerez", "storage": "localStorage"}.get(kind, kind))
+                        if kind in ("cookie", "storage"):
+                            d["severity"] = "medium"
+                            d["precondition"] = "stored-source"
+                            d["conditional"] = True
                     if phase != "auto":
                         d["note"] = ((d.get("note") + "; ") if d.get("note") else "") + \
                             "kullanici etkilesimi gerekir"
@@ -3232,6 +3268,7 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
     def taint_one(pg, start):
         eng = box.get()
         eng._last_trace = None
+        eng._obs_status = None
         if start:
             start(pg["url"])
         eng.begin(pg["url"])
@@ -3258,7 +3295,13 @@ def run(findings, dom=None, timeout=8.0, headless=True, capture=False,
                            takildi=bool(eng._killed), coktu=crashed,
                            bulgu=len(leads),
                            dogrulanan=sum(1 for x in leads if x.get("verified")))
-        bad = eng._killed or crashed
+        unreached = (not leads and err is None and not eng._killed and not crashed
+                     and getattr(eng, "_obs_status", None) == 0
+                     and not (eng._last_trace or {}).get("akis"))
+        if unreached:
+            summary["taint_pages_unreached"] = summary.get("taint_pages_unreached", 0) + 1
+            runlog.get().event("sayfa-acilamadi", u=pg["url"])
+        bad = eng._killed or crashed or unreached
         if on_page and not bad:
             on_page(pg["url"], leads)
         return leads, bad

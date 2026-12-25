@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from xpars import confirm, feedback
+
+NEEDS_PW = pytest.mark.skipif(not confirm.available(), reason="playwright yok")
+
+TWO = (b"<html><body><div id=a></div><script>"
+       b"var q=new URLSearchParams(location.search);"
+       b"var x=q.get('x'),y=q.get('y');"
+       b"if(x){document.getElementById('a').innerHTML=x}"
+       b"if(y){document.write(y)}"
+       b"</script></body></html>")
+
+
+class H(BaseHTTPRequestHandler):
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(TWO)
+
+
+@pytest.fixture(scope="module")
+def srv():
+    s = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    s.daemon_threads = True
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % s.server_address[1]
+    s.shutdown()
+
+
+@NEEDS_PW
+def test_flow_past_try_limit_is_reported_untried(srv):
+    with confirm.Engine(timeout=8.0) as eng:
+        out = eng.taint_page(srv + "/t?x=1&y=2", ["x", "y"], max_hits=1)
+    sinks = {s for o in out for s in o.get("sinks") or []}
+    assert {"innerHTML", "document.write"} <= sinks, out
+    untried = [o for o in out if o.get("untried")]
+    assert untried and not untried[0].get("verified")
+    assert "denenmedi" in untried[0]["note"]
+
+
+@NEEDS_PW
+def test_default_limit_tries_both_flows(srv):
+    with confirm.Engine(timeout=8.0) as eng:
+        out = eng.taint_page(srv + "/t?x=1&y=2", ["x", "y"])
+    assert not [o for o in out if o.get("untried")]
+    assert len([o for o in out if o.get("verified")]) >= 2
+
+
+def _run(root, name, meta, events, stack=None):
+    d = root / name
+    d.mkdir(parents=True)
+    (d / "calisma.json").write_text(json.dumps(meta), encoding="utf-8")
+    (d / "olaylar.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n{bozuk satir\n", encoding="utf-8")
+    if stack is not None:
+        (d / "takilma-yigini.txt").write_text(stack, encoding="utf-8")
+
+
+def test_feedback_groups_near_misses_across_runs(tmp_path):
+    miss = {"t": "param", "m": "GET", "u": "https://a.example/s?q=1", "p": "q",
+            "karar": "yansidi-kirilma-yok", "ctx": ["attr_dq"], "ham": "<>\"",
+            "kesit": "<input value=\"xq\">"}
+    flow = {"t": "dom", "u": "https://a.example/p", "takildi": False, "coktu": False,
+            "iz": {"akislar": [{"kaynak": "query:s", "sink": "innerHTML", "kacis": "raw",
+                                "sonuc": "tetiklenmedi"},
+                               {"kaynak": "query:t", "sink": "innerHTML", "kacis": None,
+                                "sonuc": "dogrulandi"}]}}
+    stall = {"t": "hata", "yer": "tarayici-takildi", "tur": "RuntimeError",
+             "mesaj": "60 sn ilerleme yok"}
+    _run(tmp_path, "r1", {"commit": "aaa", "durum": "takildi-yeniden-baslatilacak",
+                          "baslangic": "2026-12-01 10:00:00", "sure_sn": 10},
+         [miss, flow, stall],
+         'sayfa: x\nbekleyen cagri:\n  File "C:\\lib\\xpars\\__main__.py", line 7, in <module>\n'
+         '  File "C:\\lib\\xpars\\confirm.py", line 694, in _drain\n')
+    _run(tmp_path, "r2", {"commit": "aaa", "durum": "calisiyor",
+                          "baslangic": "2026-12-02 10:00:00"},
+         [miss, dict(miss, u="https://b.example/s?q=1"), flow], "")
+    res = feedback.collect([str(tmp_path)])
+    assert res["kosu"] == 2
+    assert res["surumler"]["aaa"]["sert_olum"] == 1
+    assert res["surumler"]["aaa"]["takilma"] == 1
+    assert res["surumler"]["aaa"]["dom_sayfa"] == 2
+    kir = [c for c in res["siniflar"] if c["tur"] == "kirilma"]
+    assert len(kir) == 1 and kir[0]["adet"] == 2 and kir[0]["host"] == 2
+    dom = [c for c in res["siniflar"] if c["tur"] == "dom-akis"]
+    assert len(dom) == 1 and dom[0]["adet"] == 1 and dom[0]["imza"][0] == "query"
+    assert res["siniflar"][0]["tur"] == "kirilma"
+    sites = {r["yer"]: r["adet"] for r in res["takilma_yeri"]}
+    assert sites == {"confirm.py:694 _drain": 1, "dokum bos": 1}
+    md = feedback.render(res)
+    assert "kacmis XSS adayi" in md and "xpars -u \"https://a.example/s?q=1\" -p q" in md
+    assert "\u2014" not in md and "\u00b7" not in md
+
+
+def test_feedback_verdict_ledger_joins_findings(tmp_path):
+    f = {"t": "param", "m": "GET", "u": "https://a.example/s?q=1", "p": "q",
+         "karar": "bulgu", "ctx": ["html"], "how": "reflected", "conf": "confirmed"}
+    _run(tmp_path / "runs", "r1", {"commit": "aaa", "durum": "tamamlandi"}, [f])
+    led = str(tmp_path / "hukumler.jsonl")
+    feedback.main(["hukum", "--url", "https://a.example/s?q=1", "--param", "q",
+                   "--hukum", "fp", "--not", "kodlanmis", "--defter", led])
+    feedback.add_verdict(led, "https://a.example/s?q=1&token=gizli", "q", "tp")
+    assert "gizli" not in open(led, encoding="utf-8").read()
+    with pytest.raises(ValueError):
+        feedback.add_verdict(led, "https://a.example/", "q", "belki")
+    assert feedback.main([str(tmp_path / "runs"), "-o", str(tmp_path / "out"),
+                          "--defter", led]) == 0
+    res = json.loads((tmp_path / "out" / "geri_besleme.json").read_text(encoding="utf-8"))
+    assert res["hukum_sayisi"] == 2
+    row = [h for h in res["hukumler"] if h["ctx"] == "html"][0]
+    assert row["fp"] == 1 and row["how"] == "reflected"
+    assert (tmp_path / "out" / "GERI_BESLEME.md").exists()
+
+
+WRITER = (b"<html><body><button id=k onclick=\"fetch('/yaz',{method:'POST',body:'a'})\">Save"
+          b"</button><a href='#' onclick=\"fetch('/yaz',{method:'POST',body:'b'});return false\">"
+          b"Vote</a><div id=o></div><script>"
+          b"fetch('/yaz',{method:'POST',body:'yukleme'});"
+          b"window.addEventListener('message',function(e){"
+          b"fetch('/yaz',{method:'POST',body:'mesaj'});"
+          b"document.getElementById('o').innerHTML=e.data});"
+          b"var q=new URLSearchParams(location.search).get('q');"
+          b"if(q){document.getElementById('o').innerHTML=q}"
+          b"</script></body></html>")
+LSPAGE = (b"<html><body><div id=o></div><script>var v=localStorage.getItem('q');"
+          b"if(v){document.getElementById('o').innerHTML=v}</script></body></html>")
+WRITES = []
+SESS = {}
+
+
+class W(BaseHTTPRequestHandler):
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, body, extra=()):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        WRITES.append(self.rfile.read(n))
+        self._send(b"ok")
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/oturum":
+            ck = self.headers.get("Cookie") or ""
+            sid = ck.split("sid=")[1].split(";")[0] if "sid=" in ck else "s%d" % (len(SESS) + 1)
+            got = self.headers.get("X-Kaynak")
+            if got:
+                SESS[sid] = got
+            self._send(("<p>" + SESS.get(sid, "") + "</p>").encode(),
+                       [("Set-Cookie", "sid=" + sid)])
+        elif path.startswith("/depo"):
+            self._send(LSPAGE)
+        else:
+            self._send(WRITER)
+
+
+@pytest.fixture(scope="module")
+def wsrv():
+    s = ThreadingHTTPServer(("127.0.0.1", 0), W)
+    s.daemon_threads = True
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % s.server_address[1]
+    s.shutdown()
+
+
+@NEEDS_PW
+def test_read_only_browser_sends_no_write_request(wsrv, monkeypatch):
+    del WRITES[:]
+    with confirm.Engine(timeout=8.0) as eng:
+        open_out = eng.taint_page(wsrv + "/w?q=1", ["q"])
+    assert WRITES, "duzenek yazma istegi uretmiyor"
+    assert [o for o in open_out if o.get("verified")]
+    del WRITES[:]
+    monkeypatch.setattr(confirm, "READ_ONLY", True)
+    with confirm.Engine(timeout=8.0, block_media=False, cache=False) as eng:
+        out = eng.taint_page(wsrv + "/w?q=1", ["q"])
+        blocked = eng.n_write_blocked
+    assert WRITES == []
+    assert blocked >= 1
+    assert [o for o in out if o.get("verified")]
+
+
+def test_no_post_flag_turns_browser_read_only(monkeypatch):
+    from xpars import cli
+    monkeypatch.setattr(confirm, "READ_ONLY", False)
+    monkeypatch.setattr(cli, "_load_urls", lambda a: [])
+    assert cli._main(["-u", "http://127.0.0.1:1/", "--no-post"]) == 2
+    assert confirm.READ_ONLY is True
+    assert cli._main(["-u", "http://127.0.0.1:1/"]) == 2
+    assert confirm.READ_ONLY is False
+
+
+@NEEDS_PW
+def test_unreachable_page_is_not_marked_done(tmp_path):
+    from xpars import state
+    p = str(tmp_path / "s.jsonl")
+    st = state.State(p)
+    url = "http://127.0.0.1:9/ulasilamaz"
+    s = confirm.run([], [], pages=[{"url": url, "params": ["x"]}], timeout=4,
+                    on_page=st.mark_taint, on_page_start=st.mark_taint_start)
+    st.close()
+    assert s["stalled_pages"], s
+    assert s.get("taint_pages_unreached", 0) >= 1
+    assert '"l": []' not in open(p, encoding="utf-8").read()
+    from xpars import report
+    skipped = report.skipped_targets({"findings": [], "dom": [], "confirm": s})
+    assert [x for x in skipped if "ulasilamaz" in x["url"]]
+
+
+@NEEDS_PW
+def test_session_bound_header_is_not_called_stored(wsrv):
+    SESS.clear()
+    f = {"method": "HEADER", "url": wsrv + "/oturum", "param": "X-Kaynak", "context": "html",
+         "contexts": ["html"], "working_payloads": ["<svg onload=alert(1)>"]}
+    confirm.run([f], [], timeout=6)
+    assert f.get("how") not in ("cache-poisoning-execution", "stored-header-execution"), f
+    assert not f.get("stored_after")
+
+
+@NEEDS_PW
+def test_stored_source_stays_conditional_on_every_page(wsrv):
+    dom = [{"url": wsrv + "/depo%d" % i, "sources": ["localstorage"], "sinks": ["innerhtml"]}
+           for i in range(1, 7)]
+    confirm.run([], dom, pages=[{"url": d["url"], "params": []} for d in dom], timeout=6)
+    hit = [d for d in dom if d.get("verified")]
+    assert len(hit) == 6, dom
+    assert all(d.get("precondition") == "stored-source" and d.get("severity") != "high"
+               for d in hit), [(d.get("precondition"), d.get("severity")) for d in hit]

@@ -8,7 +8,7 @@ import time
 
 from urllib.parse import urlencode
 
-from . import confirm, memguard, rcache, refine, runlog
+from . import confirm, memguard, pulse, rcache, refine, runlog
 
 _LAUNCH_ARGS = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--disable-blink-features=AutomationControlled",
@@ -170,6 +170,9 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                         and not rq.url.startswith("data:"):
                     route.abort()
                     return
+                if confirm.READ_ONLY and rq.method not in confirm.READ_METHODS:
+                    route.abort()
+                    return
                 if gap and route.request.is_navigation_request():
                     w = gap - (time.monotonic() - last[0])
                     if w > 0:
@@ -199,7 +202,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
                     ctx.set_extra_http_headers(dict(headers))
                 except Exception:
                     pass
-            if gap or rc is not None or block_media:
+            if gap or rc is not None or block_media or confirm.READ_ONLY:
                 try:
                     ctx.route("**/*", _route)
                 except Exception:
@@ -232,6 +235,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             if every and served >= every:
                 wd["label"] = "render-yenileme"
                 wd["tick"] = time.monotonic()
+                pulse.beat()
                 _close(browser, ctx)
                 browser, ctx = _open()
                 wd["tick"] = None
@@ -249,6 +253,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
             captured = set()
             wd["label"] = url
             wd["tick"] = time.monotonic()
+            pulse.beat()
             _jwrite(journal, {"t": "s", "u": url})
             links, forms = [], []
             page = None
@@ -356,6 +361,7 @@ def render_crawl(seeds, scope, mode="strict", timeout=12.0, max_pages=30,
         if wd["killed"] and not wd["lost"]:
             wd["label"] = "kapatma"
             wd["tick"] = time.monotonic()
+            pulse.beat()
         if not wd["lost"]:
             _close(browser, ctx)
     except Exception as exc:

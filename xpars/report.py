@@ -149,7 +149,8 @@ def skipped_targets(result):
     conf = result.get("confirm") or {}
     for u in conf.get("stalled_pages") or []:
         out.append({"tur": "dom-sayfa", "url": u, "param": None,
-                    "neden": "DOM izleme tarayicida takildi, sayfa izlenemedi"})
+                    "neden": "DOM izleme tarayicida takildi ya da sayfa acilamadi, "
+                             "sayfa izlenemedi"})
     cov = result.get("coverage") or {}
     for h in cov.get("net_given_up_hosts") or []:
         out.append({"tur": "host", "url": h, "param": None,

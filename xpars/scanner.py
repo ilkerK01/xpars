@@ -74,6 +74,9 @@ PARAM_BUDGET = None
 DEFAULT_PARAM_BUDGET = 600
 SILENT_BUDGET = 160
 TRANSPORT_MAX = 8
+TRANSPORT_BLOCK_MAX = 10
+TRANSPORT_GATE = 5
+WAF_GATE = "<svg onload=alert(1)>"
 WAF_STREAK = 20
 WAF_STREAK_HOT = 6
 WAF_HOT_AFTER = 2
@@ -1558,12 +1561,15 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
         specs += transport.char_specs(pr.get("ctfull") or "", pr.get("body") or "")
     if mode == "waf" or pr.get("waf_split") or (
             (reflected or (mode == "normal" and pr.get("reachable"))) and not cm.get("<")):
-        specs += transport.pad_specs(post=(method != "GET"))
+        pads = transport.pad_specs(post=(method != "GET"))
+        specs = (pads + specs) if (mode == "waf" or pr.get("waf_split")) else (specs + pads)
     if form:
         specs = transport.form_specs(specs)
     fallback = None
+    blk0 = drops.get("blk", 0) if drops is not None else 0
     for spec in specs[:TRANSPORT_MAX]:
         if drops is not None and (drops.get("blk", 0) >= BLOCK_MAX
+                                  or drops.get("blk", 0) - blk0 >= TRANSPORT_BLOCK_MAX
                                   or drops.get("n", 0) >= DROP_MAX):
             break
         mk2 = payloads.marker()
@@ -1576,6 +1582,10 @@ def _transport_pass(client, url, name, pr, payloads_list, evade, orig_blocked,
                 except Exception:
                     return None
         tsend = _drop_guard(tsend, drops)
+        if drops is not None and blk0 >= TRANSPORT_GATE:
+            gate = tsend(mk2 + WAF_GATE)
+            if gate is None or _is_block(gate, drops.get("base")):
+                continue
         pr2 = _probe_reflection(tsend, mk2, False, allow_shape=False,
                                 orig_blocked=orig_blocked)
         if pr2 is None or pr2.get("mode") == "dead":

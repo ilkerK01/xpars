@@ -9,7 +9,7 @@ import time
 from urllib.parse import parse_qsl, urlsplit
 
 from . import (adapt as payload_adapt, blind, burp, confirm, crawl, detect, dirscan,
-               discover as discover_mod, domtaint, http, memguard, params as paramlib, passive, payloads, refine, render, report,
+               discover as discover_mod, domtaint, http, memguard, params as paramlib, passive, payloads, pulse, refine, render, report,
                runlog, scanner, scope, session as session_mod, state as state_mod, stored,
                waf)
 
@@ -251,6 +251,10 @@ def build_parser():
     p.add_argument("--stall-limit", dest="stall_limit", type=float, default=None,
                    help="tarayicida bir sayfa bu kadar sn ilerlemezse takildi sayilir "
                         "(vars. 60); --state ile surec 75 koduyla cikar, --resume atlayarak surer")
+    p.add_argument("--stall-global", dest="stall_global", type=float, default=pulse.LIMIT,
+                   help="--state ile: hangi asamada olursa olsun bu kadar sn hic ilerleme "
+                        "(istek, sayfa, olay) yoksa yigin kaydedilir ve surec 75 ile cikar "
+                        "(vars. %d; 0: kapali)" % pulse.LIMIT)
     p.add_argument("--browser-recycle", dest="browser_recycle", type=int,
                    default=confirm.RECYCLE_PAGES,
                    help="tarayici bellegi sismesin diye bu kadar sayfada bir kapatilip yeniden "
@@ -349,19 +353,21 @@ def _stall_exit_fn(st):
         last = threading.Timer(STALL_EXIT_GRACE, os._exit, (STALL_EXIT_CODE,))
         last.daemon = True
         last.start()
-        kids = confirm._child_pids()
+        pulse.stop()
         try:
             import faulthandler
             d = getattr(runlog.get(), "path", None)
             if d:
                 with open(os.path.join(d, "takilma-yigini.txt"), "a", encoding="utf-8") as fh:
                     fh.write("sayfa: %s\n" % label)
-                    for stack in confirm.user_stacks():
-                        fh.write("bekleyen cagri:\n%s\n" % stack)
                     fh.flush()
                     faulthandler.dump_traceback(file=fh, all_threads=True)
+                    fh.flush()
+                    for stack in confirm.user_stacks():
+                        fh.write("bekleyen cagri:\n%s\n" % stack)
         except Exception:
             pass
+        kids = confirm._child_pids()
         try:
             sys.stderr.write("\n[dogrulama] tarayici takildi (%s); surec %d koduyla cikiyor, "
                              "--resume ile ayni komut kaldigi yerden surer (takilan is sonda bir kez "
@@ -383,6 +389,14 @@ def _stall_exit_fn(st):
         confirm._kill_pids(kids)
         os._exit(STALL_EXIT_CODE)
     return fn
+
+
+def _start_pulse(args, st):
+    if not args.state_path:
+        return
+    d = getattr(runlog.get(), "path", None)
+    pulse.start(args.stall_global, _stall_exit_fn(st),
+                os.path.join(d, "takilma-yigini.txt") if d else None)
 
 
 def _start_runlog(args, argv, label):
@@ -415,6 +429,7 @@ def main(argv=None):
             runlog.get().error("cokme", exc)
         raise
     finally:
+        pulse.stop()
         rl = runlog.get()
         if rl.active:
             path = rl.path
@@ -438,6 +453,7 @@ def _main(argv=None):
         args.hpp = True
         args.discover = True
     memguard.LIMIT = max(0.0, min(args.mem_limit, 100.0)) / 100.0
+    confirm.READ_ONLY = not args.post
     if args.clear:
         print("\033[2J\033[H", end="")
     banner()
@@ -470,6 +486,7 @@ def _main(argv=None):
         print("izinli hedef yok (kapsam disi)")
         return 2
     _start_runlog(args, argv, refine.host(permitted[0]) if permitted else "")
+    _start_pulse(args, None)
     if args.shuffle:
         random.shuffle(permitted)
     session_state = None
@@ -1063,6 +1080,8 @@ def _main(argv=None):
         except Exception as exc:
             sys.stderr.write("[uyari] durum dosyasi acilamadi: %s\n" % type(exc).__name__)
             st = None
+    if st is not None:
+        _start_pulse(args, st)
     payload_adapt.ENABLED = not args.no_family_order
     if payload_adapt.ENABLED and args.state_path:
         n_led = payload_adapt.bind(args.state_path + ".defter.json", resume=args.resume)

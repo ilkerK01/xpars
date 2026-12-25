@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import runlog, waf
+from . import pulse, runlog, waf
 
 DROP_RETRY_FREE = 6
 
@@ -153,6 +153,7 @@ class Client:
             resp._content_consumed = True
 
     def _log(self, method, url, status, t0=None, resp=None):
+        pulse.beat()
         rl = runlog.get()
         if rl.active:
             ms = int((time.monotonic() - t0) * 1000) if t0 else None
