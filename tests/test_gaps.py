@@ -173,8 +173,13 @@ def test_breaks_survive_requires_raw_gt_for_closing_tag():
 
 
 def test_param_budget_caps_requests(gsrv):
+    from xpars import adapt
     old = scanner.PARAM_BUDGET
     scanner.PARAM_BUDGET = 40
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
+    scanner._WAF_T.clear()
+    scanner._SCOUT_POOLS.clear()
     try:
         COUNTS.clear()
         scanner.scan(_client(), [gsrv + "/many?q=1"], threads=1,
@@ -183,6 +188,31 @@ def test_param_budget_caps_requests(gsrv):
             + scanner.REPAIR_MAX + scanner.TRANSPORT_MAX * 3 + len(scanner.SANITIZER_SET) + 2
     finally:
         scanner.PARAM_BUDGET = old
+
+
+def test_param_budget_on_a_host_with_learned_blocks_adds_only_the_scout_lane(gsrv):
+    from xpars import adapt
+    old = scanner.PARAM_BUDGET
+    scanner.PARAM_BUDGET = 40
+    adapt.reset()
+    scanner._WAF_CUTS.clear()
+    scanner._WAF_T.clear()
+    scanner._SCOUT_POOLS.clear()
+    adapt.note("127.0.0.1", adapt.family("<svg onload=alert(1)>"), "block")
+    try:
+        assert adapt.hot("127.0.0.1")
+        COUNTS.clear()
+        scanner.scan(_client(), [gsrv + "/many?q=1"], threads=1,
+                     payloads_list=payloads.load_full())
+        assert COUNTS.get("/many", 0) <= 40 + len(scanner.SPLIT_GROUPS) + 6 + scanner.STRIP_MAX + 1 \
+            + scanner.REPAIR_MAX + scanner.TRANSPORT_MAX * 3 + len(scanner.SANITIZER_SET) + 2 \
+            + adapt.SCOUT_BUDGET
+    finally:
+        scanner.PARAM_BUDGET = old
+        adapt.reset()
+        scanner._WAF_CUTS.clear()
+        scanner._WAF_T.clear()
+        scanner._SCOUT_POOLS.clear()
 
 
 def test_state_resume_skips_done_jobs(gsrv, tmp_path):
