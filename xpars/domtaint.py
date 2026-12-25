@@ -863,7 +863,9 @@ def msg_origins(url, hints=None):
         for og in ("https://%s.xpars-origin.invalid" % h, "https://xpars%s" % h):
             if og not in out:
                 out.append(og)
-    return out[:9]
+    out = out[:9]
+    plain = ["http" + og[5:] for og in out[1:]]
+    return out + [og for og in plain if og not in out]
 
 
 ATTACKER = "https://xpars-origin.invalid"

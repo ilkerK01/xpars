@@ -571,6 +571,7 @@ _TRIGGER_JS = r"""
 
 STORE_SAME_MAX = 3
 MSG_SHAPE_HITS = 3
+MSG_SHAPE_ORIGINS = 7
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 READ_ONLY = False
 FRAME_PROBE_MS = 1200
@@ -1674,7 +1675,9 @@ class Engine:
         shapes = domtaint.mine_msg_shapes(srcs)
         self._shapes = shapes
         raw = []
-        for og in (list(origins[:1]) + more)[:3]:
+        mined = [h for h in domtaint.mine_handler_hosts(text) if h]
+        near = [og for og in origins[1:] if any(h in og for h in mined)]
+        for og in list(dict.fromkeys(list(origins[:1]) + more + near))[:MSG_SHAPE_ORIGINS]:
             for i, sh in enumerate(shapes):
                 c = plan.canary("m", "sekil%d|%s" % (i, og)) + suffix
                 c2 = plan.canary("m", "sekilj%d|%s" % (i, og)) + suffix

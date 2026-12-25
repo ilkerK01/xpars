@@ -423,6 +423,21 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/msg", "/msgsafe"):
+            chk = ("if (!/^http:\\/\\/127.0.0.1/.test(o.origin)) return;" if path == "/msg"
+                   else "if (o.origin !== location.origin) return;")
+            raw = ("<html><body><h1>Widget</h1><div id=\"ileti\"></div><script>"
+                   "window.addEventListener('message', function (o) {%s"
+                   "var v = o.data; if (typeof v === 'string') { try { v = JSON.parse(v); } "
+                   "catch (h) { return; } } if (v && v.tur === 'ileti') "
+                   "document.getElementById('ileti').innerHTML = v.metin; });"
+                   "</script></body></html>" % chk).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -861,3 +876,22 @@ def test_decoded_referer_query_is_tried_even_when_the_raw_header_reflects(psrv, 
     assert any(f["url"].endswith("/ref") and f.get("param") == "Referer"
                and f.get("header_wrap") == "refq" for f in ok), finds
     assert not any("/refsafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_message_handler_with_an_open_ended_plain_http_origin_check_is_found(psrv, tmp_path):
+    dom = _dom_pair(psrv, tmp_path, ["/msg", "/msgsafe"])
+    ok = [d for d in dom if d.get("verified")]
+    assert any(d["url"].endswith("/msg") and "innerHTML" in (d.get("sinks") or [])
+               and "http://127.0.0.1." in (d.get("note") or "") for d in ok), dom
+    assert not any("/msgsafe" in d["url"] for d in dom), dom
+
+
+def test_message_origins_cover_plain_http_and_keep_the_secure_ones_first():
+    from xpars import domtaint
+    got = domtaint.msg_origins("https://www.example.gov/a", ["partner.com"])
+    assert got[0] == "https://xpars-origin.invalid"
+    assert got.index("https://partner.com.xpars-origin.invalid") < got.index(
+        "http://partner.com.xpars-origin.invalid")
+    assert "http://www.example.gov.xpars-origin.invalid" in got
+    assert all("xpars" in og for og in got)
