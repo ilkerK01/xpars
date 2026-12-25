@@ -2073,9 +2073,27 @@ def scan_json_template(client, action, template, payloads_list=None, evade=False
     return findings, []
 
 
-def scan_path(client, url, payloads_list=None, evade=False, recall=False):
+_PATH_SEEN = set()
+
+
+def _path_route_new(url, idx, segs):
+    key = (_origin(url), idx, tuple(s for i, s in segs if i != idx))
+    with _PATH_FUTILE_LOCK:
+        if key in _PATH_SEEN:
+            return False
+        _PATH_SEEN.add(key)
+    return True
+
+
+def scan_path(client, url, payloads_list=None, evade=False, recall=False, leaf_only=False,
+              dedupe=False):
     findings = []
-    for idx, seg in params.path_segments(url):
+    segs = params.path_segments(url)
+    for idx, seg in segs:
+        if leaf_only and idx != segs[-1][0]:
+            continue
+        if dedupe and not _path_route_new(url, idx, segs):
+            continue
         mk = payloads.marker()
 
         def send(p, _i=idx):
@@ -2669,6 +2687,8 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
         result["findings"].extend(state.findings)
         result["resumed_jobs"] = len(state.done)
     _STOP.clear()
+    with _PATH_FUTILE_LOCK:
+        _PATH_SEEN.clear()
     confirmed = set()
     lock = threading.Lock()
     stats = {"get_targets": 0, "net_fail": 0, "http_error": 0, "waf_blocked": 0,
@@ -2711,8 +2731,10 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
                 blocked_map[u] = blocked
         if crlf and not _STOP.is_set():
             finds = finds + crlf_mod.scan_crlf(client, u)
-        if path_scan and not _STOP.is_set() and (recall or not _path_scan_futile(client, u)):
-            finds = finds + scan_path(client, u, payloads_list, evade, recall)
+        if path_scan and not _STOP.is_set():
+            finds = finds + scan_path(
+                client, u, payloads_list, evade, recall,
+                leaf_only=not recall and _path_scan_futile(client, u), dedupe=not recall)
         if header_scan and not _STOP.is_set():
             finds = finds + scan_headers(client, u, payloads_list, evade, recall=recall)
         if csti and not _STOP.is_set():

@@ -64,6 +64,7 @@ def test_path_scan_futile_classifies():
 
 def test_path_scan_skipped_when_futile(server, monkeypatch):
     monkeypatch.setattr(scanner, "_path_scan_futile", lambda c, u: True)
-    result = scanner.scan(_client(), [server + "/pathrefl/seed"], path_scan=True,
-                          payloads_list=payloads.DEFAULT)
-    assert not any(f["method"] == "PATH" for f in result["findings"])
+    result = scanner.scan(_client(), [server + "/pathrefl/seed", server + "/pathrefl/other"],
+                          path_scan=True, payloads_list=payloads.DEFAULT)
+    hits = [f for f in result["findings"] if f["method"] == "PATH"]
+    assert len(hits) == 1 and hits[0]["path_index"] == 2, hits

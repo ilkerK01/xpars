@@ -407,6 +407,19 @@ these with a tick and moves them to the `-confirmed` detect file.
   browser is killed; with `--state` the process exits 75 and `--resume` continues, the
   stalled job retried once at the end and then skipped permanently. Finished work is never
   repeated. See the state/resume notes under Flags.
+- **Process-level watchdog.** With `--state`, if the whole process makes no progress (no
+  HTTP request, no page start, no logged event) for `--stall-global` seconds (default
+  1800, `0` disables) every thread's stack is written to `takilma-yigini.txt` in the run
+  folder and the process exits 75, whatever phase it is in. A second timer that needs no
+  Python thread (it fires even while one thread holds the interpreter) dumps the stacks
+  and ends the process with code 1 five minutes later. Waiting for memory does not count
+  as progress.
+- **Unreachable page.** A page whose navigation gets no response is not recorded as
+  finished: it is retried once at the end and, if still unreachable, listed under
+  unscanned targets.
+- **Untried flow.** A source-to-sink flow that was seen but not attacked because the
+  per-page try limit was reached is still reported as an unverified DOM lead marked
+  `untried`.
 
 ---
 
@@ -506,6 +519,22 @@ record.
 - `konsol.txt`, `sonuc.json`, `hatalar.log`, `calisma.json` (version, pid, state).
 - Cookie, `Authorization` and token/password-named parameter values are masked with `***`.
 
+### Feedback across runs
+
+`python -m xpars.feedback <runs-folder> [more folders] [-o OUT]` reads every run record
+under the given folders and writes `GERI_BESLEME.md` and `geri_besleme.json`: health per
+code version (runs, hard deaths, DOM pages, stalls per 100 pages, pages per run), where
+the browser stalled (from the stack dumps), and development candidates grouped into
+classes with a count, the number of hosts, up to three examples and a command to retry
+each one. Classes are ranked by weight times hosts; a reflection that kept raw special
+characters without a finding and a DOM flow that was seen but not triggered rank highest,
+because those are the likeliest missed vulnerabilities. The same item seen in several
+restarts is counted once.
+
+`python -m xpars.feedback hukum --url U --param P --hukum tp|fp|belirsiz [--not TEXT]`
+appends a manual verdict to `~/.xpars/hukumler.jsonl` (`--defter` changes the file); the
+report then shows true and false positives per context and detection method.
+
 ---
 
 ## Header and upload entry points
@@ -589,7 +618,9 @@ scripts per page, including names built by joining strings.
 - `--scope` allowlist, `--exclude` denylist. `europa.eu` and `unesco.org` are refused by
   default.
 - Form submission in `--stored` can create records or emails on the target; `--no-post`
-  avoids all POST/JSON form submission.
+  avoids all POST/JSON form submission and also puts the browser in read-only mode: every
+  request a page makes with a method other than GET, HEAD or OPTIONS (a clicked button, a
+  submitted form, a message listener, a script on load) is aborted before it leaves.
 - The tool injects dialog-based proof-of-concept payloads only; it does not carry
   out-of-tool exfiltration or external-script vectors. The `xpars-origin.invalid`
   addresses used for script-address sinks are answered inside the local browser.

@@ -247,3 +247,54 @@ def test_stored_source_stays_conditional_on_every_page(wsrv):
     assert len(hit) == 6, dom
     assert all(d.get("precondition") == "stored-source" and d.get("severity") != "high"
                for d in hit), [(d.get("precondition"), d.get("severity")) for d in hit]
+
+
+class P(BaseHTTPRequestHandler):
+    hits = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        import html as _h
+        from urllib.parse import unquote
+        path = unquote(self.path.split("?")[0])
+        type(self).hits.append(path)
+        if path.startswith("/kullanici/"):
+            code, body = 200, "<h1>%s</h1>" % path[len("/kullanici/"):]
+        elif path.startswith("/guvenli/"):
+            code, body = 200, "<h1>%s</h1>" % _h.escape(path[len("/guvenli/"):], quote=True)
+        else:
+            code, body = 404, "<p>%s yok</p>" % _h.escape(path, quote=True)
+        raw = ("<html><body>%s</body></html>" % body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+@pytest.fixture(scope="module")
+def psrv():
+    s = ThreadingHTTPServer(("127.0.0.1", 0), P)
+    s.daemon_threads = True
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % s.server_address[1]
+    s.shutdown()
+
+
+def test_path_segment_found_even_when_site_404_escapes(psrv):
+    from xpars import http, payloads, scanner
+    scanner._PATH_FUTILE.clear()
+    c = http.Client(timeout=5, rps=0, adapt=False)
+    assert scanner._path_scan_futile(c, psrv + "/kullanici/selin") is True
+    del P.hits[:]
+    res = scanner.scan(c, [psrv + "/kullanici/selin", psrv + "/kullanici/ali",
+                           psrv + "/guvenli/a", psrv + "/guvenli/b"],
+                       threads=1, path_scan=True, payloads_list=payloads.DEFAULT)
+    hits = [f for f in res["findings"] if f["method"] == "PATH"]
+    assert len(hits) == 1, hits
+    assert "/kullanici/" in hits[0]["url"] and hits[0]["path_index"] == 2
+    assert hits[0].get("working_payloads")
+    safe = [h for h in P.hits if h.startswith("/guvenli/")]
+    assert len(safe) < 25, len(safe)
