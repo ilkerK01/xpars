@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import html as _h
 import json
 import threading
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -271,6 +273,42 @@ def test_stored_source_stays_conditional_on_every_page(wsrv):
                for d in hit), [(d.get("precondition"), d.get("severity")) for d in hit]
 
 
+class _San(HTMLParser):
+    ATTRS = ("title", "attributename", "values", "x", "y", "width", "height", "fill")
+
+    def __init__(self, tags, safe):
+        super().__init__(convert_charrefs=True)
+        self.tags = tags
+        self.safe = safe
+        self.out = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.tags:
+            return
+        keep = []
+        for k, v in attrs:
+            if k.lower() not in self.ATTRS or (self.safe and k.lower() == "values"):
+                continue
+            v = v or ""
+            keep.append('%s="%s"' % (k, _h.escape(v, quote=True) if self.safe
+                                     else v.replace('"', "&quot;")))
+        self.out.append("<%s%s>" % (tag, (" " + " ".join(keep)) if keep else ""))
+
+    def handle_endtag(self, tag):
+        if tag in self.tags:
+            self.out.append("</%s>" % tag)
+
+    def handle_data(self, data):
+        self.out.append(_h.escape(data, quote=False))
+
+
+def _sanitize(text, tags, safe):
+    p = _San(tags, safe)
+    p.feed(text)
+    p.close()
+    return "".join(p.out)
+
+
 class P(BaseHTTPRequestHandler):
     hits = []
 
@@ -278,7 +316,6 @@ class P(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        import html as _h
         from urllib.parse import unquote
         path = unquote(self.path.split("?")[0])
         type(self).hits.append(path)
@@ -289,6 +326,19 @@ class P(BaseHTTPRequestHandler):
             js = "/w.js" if path == "/wsayfa" else "/wsafe.js"
             raw = ('<html><body><div id=w></div><script src="%s?anahtar=%s"></script>'
                    '</body></html>' % (js, _q(key, safe=""))).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ("/san", "/sansvg", "/sansafe"):
+            tags = ("b", "i", "p", "svg", "a", "animate", "text", "rect")
+            if path != "/sansvg":
+                tags += ("noscript",)
+            clean = _sanitize((qs.get("metin") or [""])[0], tags, path == "/sansafe")
+            raw = ("<html><body><h1>Bio</h1><section>%s</section></body></html>"
+                   % clean).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -604,3 +654,16 @@ def test_content_type_taken_from_a_parameter_is_switched_to_html(psrv, tmp_path)
     assert any("/ct?tur=text%2Fhtml" in f["url"] and f.get("param") == "icerik"
                and (f.get("unmasked") or {}).get("kind") == "ctype" for f in ok), finds
     assert not any("/ctsafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_sanitizer_parse_difference_and_animated_link_are_found(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/san?metin=%3Cb%3Eyazar%3C%2Fb%3E",
+                                        "/sansvg?metin=%3Cb%3Eyazar%3C%2Fb%3E",
+                                        "/sansafe?metin=%3Cb%3Eyazar%3C%2Fb%3E"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/san?" in f["url"] and "<noscript>" in (f.get("verified_payload") or "")
+               for f in ok), finds
+    assert any("/sansvg?" in f["url"] and "<animate" in (f.get("verified_payload") or "")
+               and f.get("trigger") == "interaction" for f in ok), finds
+    assert not any("/sansafe" in f["url"] for f in ok), ok

@@ -1597,6 +1597,17 @@ SANITIZER_SET = (
     '<input autofocus onfocus=alert(1)>',
     '<marquee onstart=alert(1)>x</marquee>',
     '<a href="data:text/html,<script>alert(1)</script>">x</a>',
+    '<noscript><p title="</noscript><img src=x onerror=alert(1)>">',
+    '<svg><a><animate attributeName="href" values="javascript:alert(1)"></animate>'
+    '<text x="20" y="30">XSS</text></a></svg>',
+    '<svg><a><set attributeName="href" to="javascript:alert(1)"></set>'
+    '<text x="20" y="30">XSS</text></a></svg>',
+    '<style><p title="</style><img src=x onerror=alert(1)>">',
+    '<iframe><p title="</iframe><img src=x onerror=alert(1)>">',
+    '<noembed><p title="</noembed><img src=x onerror=alert(1)>">',
+    '<xmp><p title="</xmp><img src=x onerror=alert(1)>">',
+    '<textarea><p title="</textarea><img src=x onerror=alert(1)>">',
+    '<title><p title="</title><img src=x onerror=alert(1)>">',
 )
 
 

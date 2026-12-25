@@ -519,6 +519,13 @@ _TRIGGER_JS = r"""
           navRisk = (ty === 'submit' || ty === 'image' || ty === 'reset') && !!el.form;
         }
         if (!navRisk && !dn && typeof el.click === 'function') el.click();
+        else if (!navRisk && !dn && tn2 === 'a' && (el instanceof SVGElement)) {
+          const ah = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').trim().toLowerCase();
+          let av = '';
+          try { av = el.href ? String(el.href.animVal || '') : ''; } catch(e){}
+          if (ah.indexOf('javascript:') !== 0 && av.trim().toLowerCase().indexOf('javascript:') === 0)
+            el.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+        }
       } catch(e){}
       try {
         const tn = (el.tagName || '').toLowerCase();
