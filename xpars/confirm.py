@@ -1514,6 +1514,11 @@ class Engine:
                 f["note"] = ("gorunmeyen elemana erisim tusu ve onclick yazildi; kurbanin "
                              "erisim tusuna basmasi gerekir (Windows/Linux Chrome: Alt+X, "
                              "Mac: Ctrl+Option+X)")
+        if (payload or "").startswith("<!--<script>"):
+            f["note"] = ("deger hem betik blogunun icine hem de sayfanin ilerisine yaziliyor; "
+                         "<!--<script> betik ayristiricisini cift kacis durumuna sokar, blok "
+                         "kendi kapanisinda bitmez ve ikinci yansimadaki </script> ardindan "
+                         "yazilan betik calisir")
         if method == "HEADER" and f.get("stored_after"):
             f["severity"] = "high"
             f["how"] = "stored-header-execution"

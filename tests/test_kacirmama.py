@@ -384,6 +384,20 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/dbl", "/dblsafe"):
+            v = (qs.get("q") or [""])[0]
+            js = v.replace("\\", "\\\\").replace('"', '\\"').replace("</", "<\\/")
+            if path == "/dblsafe":
+                js = js.replace("<", "\\u003c")
+            raw = ('<html><head><script>window.son = "%s";</script></head><body><h1>Ara</h1>'
+                   '<p>sonuc yok</p><form><input name="q" value="%s"><button>Ara</button>'
+                   '</form></body></html>' % (js, v.replace('"', "&quot;"))).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -794,3 +808,12 @@ def test_filter_that_reads_only_the_first_kilobyte_is_passed_with_padding(psrv, 
     assert any("/wafw?" in f["url"] and (f.get("transport") or {}).get("k") == "pad"
                and (f.get("transport") or {}).get("n", 0) > 1024 for f in ok), finds
     assert not any("/wafwsafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_script_double_escape_turns_a_later_reflection_into_script(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/dbl?q=roman", "/dblsafe?q=roman"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/dbl?" in f["url"] and (f.get("verified_payload") or "").startswith(
+        "<!--<script>") and "cift kacis" in (f.get("note") or "") for f in ok), finds
+    assert not any("/dblsafe" in f["url"] for f in ok), ok
