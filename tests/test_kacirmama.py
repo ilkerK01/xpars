@@ -295,6 +295,17 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/shr", "/shrsafe"):
+            q = "'" if path == "/shr" else '\\"'
+            raw = ('<html><body><h1>Paylas</h1><p><script>document.write("<a id=%spb%s '
+                   'href=%shttps://sosyal.example/p?u=" + location.href + "%s>Paylas</a>");'
+                   '</script></p></body></html>' % (q, q, q, q)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/olc", "/olcsafe"):
             ad = (qs.get("ad") or [""])[0]
             if path == "/olcsafe":
@@ -471,3 +482,29 @@ def test_js_scan_tracks_brackets_outside_strings_and_comments():
     assert stack == ["(", "{"] and q == "'"
     assert scanner._js_scan("x = '\\\\")[1:] == ("'", False)
     assert scanner._js_scan("x = '\\")[1:] == ("'", True)
+
+
+@NEEDS_PW
+def test_hash_written_into_a_single_quoted_attribute_is_found(psrv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "s.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text(psrv + "/shr\n" + psrv + "/shrsafe\n", encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    data = json.loads(open(out, encoding="utf-8").read())
+    ok = [f for f in data.get("dom") or [] if f.get("verified")]
+    assert any(f["url"].endswith("/shr") and f.get("verified_via") == "h"
+               and "#'" in (f.get("poc") or "") for f in ok), data.get("dom")
+    assert not any("/shrsafe" in f["url"] for f in ok), ok
+
+
+def test_attribute_only_payload_is_offered_inside_a_quoted_attribute():
+    from xpars import domtaint
+    pls = domtaint.exploit_payloads("document.write", "u=http://h/p#CANARY&x=1", "CANARY",
+                                    "mm", aq="'")
+    assert pls[0].startswith("'><img") and pls[1].startswith("'onmouseover='alert(/mm/")
+    assert not any(" " in p or "<" in p or '"' in p for p in pls[1:2])
+    plain = domtaint.exploit_payloads("document.write", "u=http://h/p#CANARY", "CANARY", "mm")
+    assert not any(p.startswith("'onmouseover") for p in plain)

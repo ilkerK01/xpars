@@ -2169,7 +2169,8 @@ class Engine:
             after = sn[i + len(c):i + len(c) + len(_ESC_SUFFIX) + 12]
             pre = sn[:i]
             in_tag = pre.rfind("<") > pre.rfind(">")
-            raw = after.startswith("<") or (in_tag and ("'" in after[:8] or '"' in after[:8]))
+            raw = after.startswith("<") or (in_tag and ("'" in after[:8] or '"' in after[:8])) \
+                or bool(h.get("aq") and h["aq"] in after[:8])
             k = (h["sink"], h["source"])
             out[k] = "raw" if raw else out.get(k, "esc")
         return out
@@ -2299,7 +2300,7 @@ class Engine:
             if h.get("phase") == "interaction":
                 lead["trigger"] = "interaction"
             pls = domtaint.exploit_payloads(h["sink"], h.get("snippet", ""),
-                                            h.get("canary", ""), m)
+                                            h.get("canary", ""), m, aq=h.get("aq"))
             if h.get("trav"):
                 pls = _trav_payloads(page_url, h["trav"], m)
                 lead["note"] = ("betik adresi sabit bir yolun ardina ekleniyor (%s); ../ ile "
