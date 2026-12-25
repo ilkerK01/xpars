@@ -929,3 +929,21 @@ def test_iso_2022_jp_form_is_offered_only_on_pages_decoded_that_way():
     assert {"k": "jis"} not in transport.char_specs("text/html; charset=utf-8", "")
     assert {"k": "jis"} not in transport.char_specs("text/html", "<html>")
     assert transport.wrap({"k": "jis"}, '";x//') == ("%1b(J%22%3Bx%2F%2F", True)
+
+
+def test_file_addresses_do_not_use_up_the_page_limit_of_a_host():
+    from xpars import confirm
+    files = [{"url": "http://h.example/_astro/p%d.js" % i, "params": []} for i in range(30)]
+    real = [{"url": "http://h.example/sayfa/%d" % i, "params": []} for i in range(10)]
+    got = [p["url"] for p in confirm._pick_pages(files + real, 4)]
+    assert got == [p["url"] for p in real[:4]]
+    few = [p["url"] for p in confirm._pick_pages(files + real[:2], 8)]
+    assert few[:2] == [p["url"] for p in real[:2]]
+    assert few[2:] == [p["url"] for p in files[:confirm.ASSET_PAGES]]
+    assert len(confirm._pick_pages(files + real, 0)) == 40
+    keep = [{"url": "http://h.example/a.js?cb=x", "params": []},
+            {"url": "http://h.example/rapor.aspx", "params": []},
+            {"url": "http://h.example/cgi/ara.dll", "params": []}]
+    assert [p["url"] for p in confirm._pick_pages(keep, 2)] == [keep[1]["url"], keep[2]["url"]]
+    assert [p["url"] for p in confirm._pick_pages(keep, 3)][2] == keep[0]["url"]
+

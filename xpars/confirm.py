@@ -2843,11 +2843,26 @@ _TAINT_COVERED = ("search", "hash", "name", "message", "path", "referrer")
 _TAINT_STORED = ("storage", "cookie")
 
 
+PAGE_ASSET_EXT = frozenset((
+    "js", "mjs", "cjs", "css", "json", "xml", "rss", "atom", "wasm", "map", "txt", "csv",
+    "xls", "xlsx", "doc", "docx", "ppt", "pptx", "pdf", "zip", "rar", "gz", "png", "jpg",
+    "jpeg", "gif", "svg", "ico", "bmp", "webp", "woff", "woff2", "ttf", "otf", "eot", "mp3",
+    "mp4", "webm", "avi", "mov", "m4s", "jsdbx"))
+ASSET_PAGES = 3
+
+
+def _page_asset(path):
+    last = (path or "").rsplit("/", 1)[-1]
+    return "." in last and last.rsplit(".", 1)[-1].lower() in PAGE_ASSET_EXT
+
+
 def _pick_pages(pages, per_host):
     out = []
     count = {}
     seen = set()
     later = []
+    held = []
+    assets = {}
     for pg in pages or []:
         u = pg.get("url") if isinstance(pg, dict) else pg
         if not u:
@@ -2859,11 +2874,20 @@ def _pick_pages(pages, per_host):
         seen.add(key)
         h = parts.hostname or ""
         rec = pg if isinstance(pg, dict) else {"url": u, "params": []}
+        if per_host and _page_asset(parts.path):
+            if assets.get(h, 0) < ASSET_PAGES:
+                assets[h] = assets.get(h, 0) + 1
+                held.append((h, rec))
+            continue
         if per_host and count.get(h, 0) >= per_host:
             later.append((h, rec))
             continue
         count[h] = count.get(h, 0) + 1
         out.append(rec)
+    for h, rec in held:
+        if count.get(h, 0) < per_host:
+            count[h] = count.get(h, 0) + 1
+            out.append(rec)
     if not later:
         return out
     bonus = max(1, per_host // 2)
