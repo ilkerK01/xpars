@@ -412,6 +412,31 @@ def _start_runlog(args, argv, label):
     print("[kayit] %s" % rl.path)
 
 
+def _detect_key(f):
+    return "%s %s param=%s ctx=%s " % (f.get("method", ""), f.get("url", ""),
+                                        f.get("param", ""), f.get("context", ""))
+
+
+def _detect_pending(path, findings, seen):
+    out = []
+    old = None
+    for f in findings:
+        key = (f.get("method"), f.get("url"), f.get("param"), f.get("context"))
+        if key in seen:
+            continue
+        seen.add(key)
+        if old is None:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    old = fh.read()
+            except Exception:
+                old = ""
+        if _detect_key(f) in old:
+            continue
+        out.append(f)
+    return out
+
+
 def main(argv=None):
     status = "coktu"
     confirm.bind_children()
@@ -957,11 +982,7 @@ def _main(argv=None):
         if not args.detectpath:
             return
         new_lines = []
-        for f in findings:
-            key = (f.get("method"), f.get("url"), f.get("param"), f.get("context"))
-            if key in detect_seen:
-                continue
-            detect_seen.add(key)
+        for f in _detect_pending(args.detectpath, findings, detect_seen):
             ts = time.strftime("%H:%M:%S")
             sev = str(f.get("severity", "")).upper()
             vrf = "verified" if f.get("verified") else "reflected"
@@ -988,10 +1009,6 @@ def _main(argv=None):
             ts, mark, sev, f.get("method", ""), f.get("url", ""),
             f.get("param", ""), f.get("context", ""),
             f.get("confidence", ""), pay)
-
-    def _detect_key(f):
-        return "%s %s param=%s ctx=%s " % (f.get("method", ""), f.get("url", ""),
-                                            f.get("param", ""), f.get("context", ""))
 
     def _merge_lines(path, keys, new_lines):
         old = []

@@ -78,3 +78,17 @@ def test_full_payloads_flag(server, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "tam liste" in out
+
+
+def test_detect_lines_left_by_an_interrupted_run_are_not_written_again(tmp_path):
+    dp = os.path.join(str(tmp_path), "detect.txt")
+    old = {"method": "GET", "url": "http://h.test/a?q=1", "param": "q", "context": "html"}
+    new = {"method": "GET", "url": "http://h.test/a?q=1&r=2", "param": "q", "context": "html"}
+    with open(dp, "w", encoding="utf-8") as f:
+        f.write("[10:00:00] HIGH reflected GET http://h.test/a?q=1 param=q ctx=html "
+                "conf=confirmed payload=<svg onload=alert(1)>\n")
+    seen = set()
+    assert cli._detect_pending(dp, [old, new], seen) == [new]
+    assert cli._detect_pending(dp, [old, new], seen) == []
+    assert cli._detect_pending(os.path.join(str(tmp_path), "yok.txt"), [old], set()) == [old]
+
