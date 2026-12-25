@@ -277,6 +277,25 @@ def _dom_candidates(js_sink: bool, m: str, url_sink: bool = False) -> list[str]:
 
 
 LITE_KINDS = 2
+KEEP_PARAMS = 3
+
+
+def _keep_targets(base, m):
+    parts = urlsplit(base)
+    try:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except Exception:
+        return []
+    lead = "javascript:alert(/%s/.source)//" % m
+    out = []
+    for k, v in pairs:
+        if not v or not ("/" in v or "." in v):
+            continue
+        tail = re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*:/*", "", v).lstrip("/")
+        new = [(a, (lead + tail) if a == k else b) for a, b in pairs]
+        out.append((urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                urlencode(new, quote_via=quote), "")), k))
+    return out
 LITE_NOTE = ("calisma aninda izlemede kaynak sinke ulasmadi; sinirli kor deneme de "
              "calismadi, statik ipucu olarak kaldi")
 
@@ -521,6 +540,9 @@ _TRIGGER_JS = r"""
           }
           const fa = (f.getAttribute('action') || '').trim().toLowerCase();
           if (fa.indexOf('javascript:') === 0) { try { f.submit(); } catch(e){} }
+          else if (!denied(f)) {
+            try { f.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); } catch(e){}
+          }
         } catch(e){}
       }
     } catch(e){}
@@ -668,7 +690,7 @@ class Engine:
         if self.storage_state is not None:
             kw["storage_state"] = self.storage_state
         self.ctx = self.browser.new_context(**kw)
-        if self.block_media or self.min_gap or self._rcache is not None or READ_ONLY:
+        if True:
             try:
                 self.ctx.route("**/*", self._media_route)
             except Exception:
@@ -743,6 +765,24 @@ class Engine:
                 route.continue_()
             except Exception:
                 pass
+
+    def _trigger(self, page, arg, wait):
+        prev = self._read_only
+        self._read_only = True
+        try:
+            for fr in self._live(page.frames):
+                try:
+                    fr.evaluate(_TRIGGER_JS, arg)
+                except Exception as e:
+                    if _lost_error(e):
+                        raise
+            try:
+                page.wait_for_timeout(wait)
+            except Exception as e:
+                if _lost_error(e):
+                    raise
+        finally:
+            self._read_only = prev
 
     def _as_stranger(self, fn):
         saved = None
@@ -998,12 +1038,7 @@ class Engine:
                 except Exception:
                     pass
             if interact:
-                for fr in self._live(page.frames):
-                    try:
-                        fr.evaluate(_TRIGGER_JS, self._gmark or "")
-                    except Exception:
-                        pass
-                page.wait_for_timeout(200)
+                self._trigger(page, self._gmark or "", 200)
                 _drain()
                 if not msgs and (self._extend_wait(page, "__xdti", 2500)
                                  or self._extend_wait(page, "__xdt", 2500)):
@@ -1709,13 +1744,8 @@ class Engine:
                 pass
             if not suffix:
                 self._scroll_through(page)
-                for fr in self._live(page.frames):
-                    try:
-                        fr.evaluate(_TRIGGER_JS, plan.prefix)
-                    except Exception:
-                        pass
+                self._trigger(page, plan.prefix, 400)
                 try:
-                    page.wait_for_timeout(400)
                     self._extend_wait(page, "__xdti", 2500)
                 except Exception:
                     pass
@@ -1917,12 +1947,7 @@ class Engine:
                     page.wait_for_timeout(150)
                 except Exception:
                     pass
-            for fr in self._live(page.frames):
-                try:
-                    fr.evaluate(_TRIGGER_JS, plan.prefix)
-                except Exception:
-                    pass
-            page.wait_for_timeout(350)
+            self._trigger(page, plan.prefix, 350)
             self._collect(page, vals, names)
         except Exception as e:
             if _lost_error(e):
@@ -2487,6 +2512,26 @@ class Engine:
                     if phase != "auto":
                         d["note"] = ((d.get("note") + "; ") if d.get("note") else "") + \
                             "kullanici etkilesimi gerekir"
+                    return True
+        if url_sink and "search" in kinds:
+            for target, pname in _keep_targets(base, m)[:KEEP_PARAMS]:
+                got = self._run(lambda p, _t=target: p.goto(_t, wait_until="domcontentloaded"),
+                                wait=self.dom_wait)
+                if self._fired(got, m):
+                    phase = self._phase_of(m)
+                    d["verified"] = True
+                    d["how"] = "dom-execution"
+                    d["severity"] = "high"
+                    d["verified_payload"] = "javascript:alert(/%s/.source)//" % m
+                    d["payload"] = d["verified_payload"]
+                    d["verified_via"] = "search"
+                    d["trigger"] = phase
+                    d["confirm_marker"] = m
+                    d["poc"] = target
+                    d["note"] = ("yonlendirme: %s parametresinin ozgun degeri yukun sonunda "
+                                 "korununca sayfanin deger denetimi geciliyor" % pname)
+                    if phase != "auto":
+                        d["note"] += "; kullanici etkilesimi gerekir"
                     return True
         d["verified"] = False
         if lite:

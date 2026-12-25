@@ -138,6 +138,26 @@ LSPAGE = (b"<html><body><div id=o></div><script>var v=localStorage.getItem('q');
           b"if(v){document.getElementById('o').innerHTML=v}</script></body></html>")
 WRITES = []
 SESS = {}
+REDIR = {
+    "/yon": (b"<html><body><p>donuluyor</p><script>"
+             b"var h=new URLSearchParams(location.search).get('hedef')||'';"
+             b"if(h.indexOf('magaza.example')!==-1)location.href=h;</script></body></html>"),
+    "/yonsafe": (b"<html><body><p>donuluyor</p><script>"
+                 b"var h=new URLSearchParams(location.search).get('hedef')||'';"
+                 b"try{var u=new URL(h);if(u.protocol==='https:'&&u.hostname==='magaza.example')"
+                 b"location.href=u.href;}catch(e){}</script></body></html>"),
+    "/gir": (b"<html><body><form id=g><input name=kadi><button type=submit>Giris</button></form>"
+             b"<script>document.getElementById('g').addEventListener('submit',function(o){"
+             b"o.preventDefault();"
+             b"location.href=new URLSearchParams(location.search).get('sonra')||'/hesap';});"
+             b"</script></body></html>"),
+    "/girsafe": (b"<html><body><form id=g><input name=kadi><button type=submit>Giris</button>"
+                 b"</form><script>document.getElementById('g').addEventListener('submit',"
+                 b"function(o){o.preventDefault();"
+                 b"var s=new URLSearchParams(location.search).get('sonra')||'/hesap';"
+                 b"location.href=(s.charAt(0)==='/'&&s.charAt(1)!=='/')?s:'/hesap';});"
+                 b"</script></body></html>"),
+}
 
 
 class W(BaseHTTPRequestHandler):
@@ -171,6 +191,8 @@ class W(BaseHTTPRequestHandler):
                        [("Set-Cookie", "sid=" + sid)])
         elif path.startswith("/depo"):
             self._send(LSPAGE)
+        elif path in REDIR:
+            self._send(REDIR[path])
         else:
             self._send(WRITER)
 
@@ -298,3 +320,28 @@ def test_path_segment_found_even_when_site_404_escapes(psrv):
     assert hits[0].get("working_payloads")
     safe = [h for h in P.hits if h.startswith("/guvenli/")]
     assert len(safe) < 25, len(safe)
+
+
+@NEEDS_PW
+def test_redirect_param_dom_xss_found_and_safe_twins_stay_quiet(wsrv, tmp_path):
+    from xpars import cli
+    out = str(tmp_path / "r.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text("\n".join([
+        wsrv + "/yon?hedef=https%3A%2F%2Fmagaza.example%2Ftamam",
+        wsrv + "/yonsafe?hedef=https%3A%2F%2Fmagaza.example%2Ftamam",
+        wsrv + "/gir?sonra=%2Fhesap",
+        wsrv + "/girsafe?sonra=%2Fhesap"]) + "\n", encoding="utf-8")
+    del WRITES[:]
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out])
+    assert rc == 0
+    data = json.loads(open(out, encoding="utf-8").read())
+    ok = {}
+    for f in (data.get("dom") or []) + (data.get("findings") or []):
+        if f.get("verified"):
+            ok[f["url"].split("?")[0].rsplit("/", 1)[1]] = f
+    assert "yon" in ok and "magaza.example" in ok["yon"]["poc"], data.get("dom")
+    assert "gir" in ok, data.get("dom")
+    assert "yonsafe" not in ok and "girsafe" not in ok, ok
+    assert WRITES == []
