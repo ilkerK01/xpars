@@ -1881,21 +1881,107 @@ def _subscript_pass(client, url, name, send, payloads_list, evade, recall):
     return None
 
 
+HEADER_CRLF = True
+HEADER_CRLF_PARAMS = 2
+UNMASK = True
+UNMASK_MAX = 2
+FORMAT_WORDS = ("json", "xml", "txt", "text", "plain", "csv", "raw", "jsonp")
+
+
+def _note_side(side, name, mk, r):
+    try:
+        hist = list(getattr(r, "history", None) or [])
+        first = hist[0] if hist else r
+        ct = first.headers.get("Content-Type", "") or ""
+        fresh = name not in side["seen"]
+        if mk in ct:
+            if fresh:
+                side["ctgate"].append(name)
+        elif side.get("ctype") is None:
+            side["ctype"] = ct
+        if not fresh:
+            return
+        side["seen"].add(name)
+        if any(mk in str(v) for v in first.headers.values()):
+            side["hdr"].append(name)
+        if hist and mk in (hist[0].text or ""):
+            side["hop"][name] = hist[0].headers.get("Location", "") or ""
+    except Exception:
+        pass
+
+
+def _unmask_pass(client, url, side, findings, payloads_list, evade, orig_blocked):
+    names = [n for n in params.injectable(url) if not n.startswith(";")]
+    if len(names) < 2:
+        return []
+    done = {f.get("param") for f in findings if f.get("working_payloads")}
+    alts = []
+    for n, loc in side["hop"].items():
+        if n in done or not loc:
+            continue
+        for g in names:
+            v = unquote(_orig_value(url, g) or "")
+            if g != n and v and (v == loc or v in loc):
+                alts.append((params.set_param(url, g, ""), [n], "redirect", g))
+                break
+    ct = (side.get("ctype") or "").lower()
+    for g in names:
+        v = unquote(_orig_value(url, g) or "").strip().lower()
+        new = ""
+        if g in side["ctgate"] or ("/" in v and v in ct and "html" not in ct):
+            new = "text/html"
+        elif v in FORMAT_WORDS and ct and "html" not in ct:
+            new = "html"
+        rest = [x for x in names if x != g]
+        if new and new != v and rest:
+            alts.append((params.set_param(url, g, new), rest, "ctype", g))
+    out = []
+    for alt, rest, kind, gate in alts[:UNMASK_MAX]:
+        if _STOP.is_set():
+            break
+        try:
+            r = client.get(alt)
+        except Exception:
+            continue
+        if r is None or _is_block(r):
+            continue
+        if kind == "redirect":
+            if getattr(r, "history", None) or (r.headers.get("Location") or "").strip():
+                continue
+        elif "html" not in (r.headers.get("Content-Type") or "").lower():
+            continue
+        fs, _ = scan_url(client, alt, payloads_list, None, evade, False,
+                         orig_blocked=orig_blocked, only=rest)
+        for f in fs:
+            f["unmasked"] = {"kind": kind, "param": gate}
+            add = ("yonlendirme govdesi: %s bos birakilinca Location bos kaliyor, tarayici "
+                   "yonlenmeyip govdeyi isliyor" % gate) if kind == "redirect" else (
+                "yanit turu %s parametresinden aliniyor; deger html yapilinca yansima "
+                "HTML olarak isleniyor" % gate)
+            f["note"] = ((f.get("note") + "; ") if f.get("note") else "") + add
+        out.extend(fs)
+    return out
+
+
 def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=False,
-             orig_blocked=None, only=None, blocked_out=None, retry=False, hpp=False):
+             orig_blocked=None, only=None, blocked_out=None, retry=False, hpp=False,
+             crlf_quick=True):
     findings = []
     blind_sent = []
     pair_cands = []
+    side = {"seen": set(), "hdr": [], "hop": {}, "ctype": None, "ctgate": []}
     for name in params.injectable(url):
         if only is not None and name not in only:
             continue
         mk = payloads.marker()
 
-        def send(p, _n=name):
+        def send(p, _n=name, _mk=mk):
             try:
-                return client.get(params.set_param(url, _n, p))
+                r = client.get(params.set_param(url, _n, p))
             except Exception:
                 return None
+            _note_side(side, _n, _mk, r)
+            return r
 
         send = _drop_guard(send)
         pr = _probe_reflection(send, mk, recall, orig_blocked=orig_blocked)
@@ -1973,6 +2059,14 @@ def scan_url(client, url, payloads_list=None, blind=None, evade=False, recall=Fa
                     break
         if blind and send(blind) is not None:
             blind_sent.append({"url": url, "param": name})
+    if only is None and not recall and not _STOP.is_set():
+        if HEADER_CRLF and crlf_quick:
+            for n in side["hdr"][:HEADER_CRLF_PARAMS]:
+                findings.extend(crlf_mod.scan_crlf(client, url, only=(n,), quick=True))
+        if UNMASK and (side["hop"] or side["ctgate"]
+                       or "html" not in (side.get("ctype") or "html").lower()):
+            findings.extend(_unmask_pass(client, url, side, findings, payloads_list, evade,
+                                         orig_blocked))
     if len(pair_cands) >= 2 and not recall:
         f = _pair_mode(client, url, pair_cands[:3])
         if f is not None:
@@ -2996,7 +3090,7 @@ def scan(client, urls, threads=8, payloads_list=None, blind=None, post_forms=Non
         blocked = []
         finds, blind_sent = scan_url(client, u, payloads_list, blind, evade, recall,
                                      orig_blocked=orig_blocked, blocked_out=blocked,
-                                     hpp=hpp)
+                                     hpp=hpp, crlf_quick=not crlf)
         if blocked:
             with lock:
                 blocked_map[u] = blocked

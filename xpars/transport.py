@@ -186,8 +186,10 @@ def wrap(spec, payload):
     if k == "crlf":
         sep = spec.get("sep") or "%0d%0a"
         head = quote(spec.get("pre") or "", safe="")
-        return (head + sep + "Content-Type:%20text/html" + sep + "Content-Length:%20"
-                + str(len(payload.encode("utf-8", "replace"))) + sep + sep
+        length = ""
+        if spec.get("cl", True):
+            length = "Content-Length:%20" + str(len(payload.encode("utf-8", "replace"))) + sep
+        return (head + sep + "Content-Type:%20text/html" + sep + length + sep
                 + quote(payload, safe="")), True
     return payload, False
 

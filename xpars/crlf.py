@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qsl, urlsplit
 
 from . import params, payloads
@@ -83,7 +84,8 @@ def evaluate(context, hdr_name, cookie_name, marker, resp_headers, body):
             return "header injected: " + hdr_name
         return None
     if cookie_name is not None:
-        if cookie_name.lower() in hl.get("set-cookie", ""):
+        if re.search(r"(?:^|,)\s*" + re.escape(cookie_name.lower()) + "=",
+                     hl.get("set-cookie", "")):
             return "set-cookie injected: " + cookie_name
         return None
     b = body or ""
@@ -93,15 +95,34 @@ def evaluate(context, hdr_name, cookie_name, marker, resp_headers, body):
     return None
 
 
-def scan_crlf(client, url):
+QUICK_ENCODINGS = ("%0a", "%0d", "%E5%98%8A%E5%98%8D")
+
+
+def _length_first(resp, key):
+    try:
+        keys = [k.lower() for k in resp.raw.headers.keys()]
+    except Exception:
+        return False
+    key = (key or "").lower()
+    if "content-length" not in keys or key not in keys:
+        return False
+    return keys.index("content-length") < keys.index(key)
+
+
+def scan_crlf(client, url, only=None, quick=False):
     out = []
     for name in params.injectable(url):
+        if only is not None and name not in only:
+            continue
         mk = payloads.marker()
         seen = set()
         body_sep = None
+        own_length = True
         orig = _orig(url, name)
         for context, value, hdr_name, cookie_name in vectors(mk):
             if context in seen:
+                continue
+            if quick and context != "crlf-header":
                 continue
             try:
                 resp = client.get(params.set_param(url, name, value))
@@ -117,6 +138,7 @@ def scan_crlf(client, url):
             seen.add(context)
             if context == "crlf-header":
                 body_sep = "%0d%0a"
+                own_length = not _length_first(resp, hdr_name)
             if context in MANUAL:
                 ev = ev + " (verify manually)"
             out.append({
@@ -133,8 +155,10 @@ def scan_crlf(client, url):
                 "verified": False,
             })
         for context, raw, hdr_name, cookie_name in encoded_vectors(mk):
-            if "crlf-encoded" in seen:
+            if "crlf-encoded" in seen or (quick and body_sep):
                 break
+            if quick and not raw.startswith(tuple(e + "Set-Cookie" for e in QUICK_ENCODINGS)):
+                continue
             try:
                 resp = client.get(params.set_param_raw(url, name, raw))
             except Exception:
@@ -149,6 +173,7 @@ def scan_crlf(client, url):
             seen.add(context)
             if body_sep is None:
                 body_sep = raw[:raw.find("Set-Cookie:")]
+                own_length = not _length_first(resp, "set-cookie")
             out.append({
                 "url": url,
                 "param": name,
@@ -173,7 +198,7 @@ def scan_crlf(client, url):
                 "status": 200,
                 "payload": "<svg onload=alert(1)>",
                 "working_payloads": [],
-                "transport": {"k": "crlf", "sep": body_sep, "pre": orig},
+                "transport": {"k": "crlf", "sep": body_sep, "pre": orig, "cl": own_length},
                 "evidence": "yanit basligina satir sonu yazilabiliyor",
                 "severity": "high",
                 "how": "crlf-body",

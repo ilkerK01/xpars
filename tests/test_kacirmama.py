@@ -295,6 +295,43 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/crl", "/crlsafe"):
+            ad = (qs.get("ad") or [""])[0]
+            if path == "/crlsafe":
+                ad = ad.replace("\r", "").replace("\n", "")
+            raw = b"<html><body><p>ayar kaydedildi, tercihleriniz bir sonraki ziyarette " \
+                  b"hatirlanacak ve liste buna gore siralanacak</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Set-Cookie", "ayar=" + ad + "; Path=/")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ("/out", "/outsafe"):
+            msg = (qs.get("mesaj") or [""])[0]
+            if path == "/outsafe":
+                msg = _h.escape(msg, quote=True)
+            raw = ("<html><body><h1>Cikis</h1><p>%s</p></body></html>" % msg).encode()
+            self.send_response(302)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Location", (qs.get("don") or [""])[0])
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if path in ("/ct", "/ctsafe"):
+            tur = (qs.get("tur") or ["text/plain"])[0]
+            if path == "/ctsafe":
+                tur = "text/plain"
+            raw = (qs.get("icerik") or [""])[0].encode()
+            self.send_response(200)
+            self.send_header("Content-Type", tur + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/shr", "/shrsafe"):
             q = "'" if path == "/shr" else '\\"'
             raw = ('<html><body><h1>Paylas</h1><p><script>document.write("<a id=%spb%s '
@@ -508,3 +545,62 @@ def test_attribute_only_payload_is_offered_inside_a_quoted_attribute():
     assert not any(" " in p or "<" in p or '"' in p for p in pls[1:2])
     plain = domtaint.exploit_payloads("document.write", "u=http://h/p#CANARY", "CANARY", "mm")
     assert not any(p.startswith("'onmouseover") for p in plain)
+
+
+def _scan_pair(psrv, tmp_path, lines, extra=()):
+    from xpars import cli
+    out = str(tmp_path / "o.json")
+    urls = tmp_path / "u.txt"
+    urls.write_text("".join(psrv + x + "\n" for x in lines), encoding="utf-8")
+    rc = cli.main(["--urls", str(urls), "--rps", "0", "-t", "2", "--no-runlog", "--no-adapt",
+                   "-o", out] + list(extra))
+    assert rc == 0
+    return json.loads(open(out, encoding="utf-8").read()).get("findings") or []
+
+
+@NEEDS_PW
+def test_value_reflected_in_a_header_gets_a_line_break_check_by_default(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/crl?ad=genel", "/crlsafe?ad=genel"])
+    assert any("/crl?" in f["url"] and f.get("method") == "CRLF" for f in finds), finds
+    assert any("/crl?" in f["url"] and f.get("verified") and f.get("how", "").startswith(
+        "browser-execution") and (f.get("transport") or {}).get("k") == "crlf"
+        for f in finds), finds
+    assert not any("/crlsafe" in f["url"] for f in finds), finds
+
+
+def test_cookie_name_inside_a_cookie_value_is_not_an_injected_cookie():
+    from xpars import crlf
+    assert crlf.evaluate("crlf-encoded", None, "enc-m1", "m1",
+                         {"Set-Cookie": "ayar=Set-Cookie:enc-m1=1; Path=/"}, "") is None
+    assert crlf.evaluate("crlf-encoded", None, "enc-m1", "m1",
+                         {"Set-Cookie": "ayar=x, enc-m1=1"}, "")
+    assert crlf.evaluate("crlf-setcookie", None, "xpars-m1", "m1",
+                         {"Set-Cookie": "xpars-m1=1"}, "")
+
+
+def test_line_break_body_keeps_its_own_length_only_when_none_was_sent_before():
+    from xpars import transport
+    with_len, _ = transport.wrap({"k": "crlf", "sep": "%0d%0a", "pre": "a"}, "<b>")
+    without, _ = transport.wrap({"k": "crlf", "sep": "%0d%0a", "pre": "a", "cl": False}, "<b>")
+    assert "Content-Length" in with_len and "Content-Length" not in without
+    assert without.endswith("Content-Type:%20text/html%0d%0a%0d%0a%3Cb%3E")
+
+
+@NEEDS_PW
+def test_redirect_body_is_scanned_once_the_location_can_be_emptied(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/out?don=%2F&mesaj=gorusuruz",
+                                        "/outsafe?don=%2F&mesaj=gorusuruz"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/out?don=&" in f["url"] and f.get("param") == "mesaj"
+               and (f.get("unmasked") or {}).get("kind") == "redirect" for f in ok), finds
+    assert not any("/outsafe" in f["url"] for f in ok), ok
+
+
+@NEEDS_PW
+def test_content_type_taken_from_a_parameter_is_switched_to_html(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/ct?tur=text%2Fplain&icerik=liste",
+                                        "/ctsafe?tur=text%2Fplain&icerik=liste"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any("/ct?tur=text%2Fhtml" in f["url"] and f.get("param") == "icerik"
+               and (f.get("unmasked") or {}).get("kind") == "ctype" for f in ok), finds
+    assert not any("/ctsafe" in f["url"] for f in ok), ok
