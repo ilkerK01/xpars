@@ -385,3 +385,20 @@ def test_value_printed_raw_in_loaded_script_file_is_found(psrv, tmp_path):
     assert any("/wsayfa?" in f["url"] and f.get("via_script", "").endswith("/w.js")
                for f in ok), data.get("findings")
     assert not any("/wsayfasafe" in f["url"] for f in ok), ok
+
+
+def test_feedback_ignores_the_empty_stack_file_of_a_run_that_did_not_stall(tmp_path):
+    from xpars import feedback
+    ok = tmp_path / "20261225-000001_a"
+    bad = tmp_path / "20261225-000002_a"
+    for d, status in ((ok, "bitti"), (bad, "calisiyor")):
+        d.mkdir()
+        (d / "calisma.json").write_text(json.dumps({"kod_ozeti": "k1", "durum": status}),
+                                        encoding="utf-8")
+        (d / "olaylar.jsonl").write_text("", encoding="utf-8")
+        (d / "takilma-yigini.txt").write_text("", encoding="utf-8")
+    c = feedback.Collector()
+    c.feed(str(ok))
+    assert sum(c.stacks.values()) == 0
+    c.feed(str(bad))
+    assert c.stacks[("k1", "dokum bos")] == 1

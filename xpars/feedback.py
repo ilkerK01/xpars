@@ -205,6 +205,7 @@ class Collector:
         if start:
             self.first = min(self.first or start, start)
             self.last = max(self.last or start, start)
+        stalls = b["takilma"]
         for o in _events(os.path.join(d, "olaylar.jsonl")):
             t = o.get("t")
             if t == "param":
@@ -236,7 +237,9 @@ class Collector:
         if os.path.isfile(sp):
             try:
                 with open(sp, encoding="utf-8", errors="replace") as fh:
-                    self.stacks[(build, _stack_site(fh.read()))] += 1
+                    text = fh.read()
+                if text.strip() or b["takilma"] > stalls or status == "calisiyor":
+                    self.stacks[(build, _stack_site(text))] += 1
             except OSError:
                 pass
 
