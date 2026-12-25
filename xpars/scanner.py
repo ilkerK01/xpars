@@ -2479,7 +2479,7 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
                            payloads_list, send, client, evade, recall)
         if f is not None:
             findings.append(f)
-        if hname == "Referer" and (f is None or _weak(f)):
+        if hname == "Referer":
             mk = payloads.marker()
 
             def rsend(p):
@@ -2497,6 +2497,8 @@ def scan_headers(client, url, payloads_list=None, evade=False, cookie_probe=True
                 rf["note"] = ((rf.get("note") + "; ") if rf.get("note") else "") + \
                     ("Referer adresindeki sorgu parametresi cozulup yaziliyor; saldirgan "
                      "sayfasi referrer ilkesini unsafe-url yapip kurbani yonlendirir")
+                if f is not None and not _weak(rf) and f in findings:
+                    findings.remove(f)
                 findings.append(rf)
     if cookie_probe:
         session_cookies = _session_cookie_map(client)

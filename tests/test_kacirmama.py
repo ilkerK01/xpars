@@ -411,6 +411,18 @@ class P(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path in ("/ref", "/refsafe"):
+            ref = unquote(self.headers.get("Referer") or "")
+            if path == "/refsafe":
+                ref = _h.escape(ref, quote=True)
+            raw = ("<html><body><h1>Tasindi</h1><p>Geldiginiz sayfa: %s</p></body></html>"
+                   % ref).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if path in ("/acc", "/accsafe"):
             dil = (qs.get("dil") or [""])[0]
             dil = _h.escape(dil, quote=True) if path == "/accsafe" else \
@@ -840,3 +852,12 @@ def test_payload_split_over_two_truncated_parameters_is_found(psrv, tmp_path):
                for f in ok), finds
     assert not any("/splsafe" in f["url"] and (f.get("verified") or f.get("companion"))
                    for f in finds), finds
+
+
+@NEEDS_PW
+def test_decoded_referer_query_is_tried_even_when_the_raw_header_reflects(psrv, tmp_path):
+    finds = _scan_pair(psrv, tmp_path, ["/ref", "/refsafe"], extra=["--header-scan"])
+    ok = [f for f in finds if f.get("verified")]
+    assert any(f["url"].endswith("/ref") and f.get("param") == "Referer"
+               and f.get("header_wrap") == "refq" for f in ok), finds
+    assert not any("/refsafe" in f["url"] for f in ok), ok
